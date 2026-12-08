@@ -46,11 +46,14 @@ func (h *Handler) handleEnroll(w http.ResponseWriter, r *http.Request) {
 	}
 	nodeID, nodeToken, err := h.store.EnrollNode(r.Context(), req)
 	if err != nil {
-		if errors.Is(err, store.ErrInvalidBootstrapTok) {
+		switch {
+		case errors.Is(err, store.ErrInvalidBootstrapTok), errors.Is(err, store.ErrInvalidNodeCreds):
 			writeError(w, http.StatusUnauthorized, err.Error())
-			return
+		case errors.Is(err, store.ErrNodeRevoked), errors.Is(err, protocol.ErrPolicyConflict):
+			writeError(w, http.StatusConflict, err.Error())
+		default:
+			writeError(w, http.StatusInternalServerError, err.Error())
 		}
-		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, protocol.EnrollResponse{

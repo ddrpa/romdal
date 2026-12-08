@@ -91,7 +91,7 @@ romdal/
 * `staging/`（`0700`）：暂存下载的更新归档包、清单与签名文件。
 
 3. Helper 特权策略与离线更新锚点（`romdal` 用户完全不可读）
-* `local` 参数（`/etc/romdal-helper/policies.d/`）：存储在远端控制面（`nodes.config_json`，供无状态 Spring Boot 控制台查询编辑），仅代表**运行期不可由远端任务修改**，只能通过控制面引导安装（`install.sh`）或原地重注册（`reenroll.sh`）下发至目标机 `root` 只读目录。
+* `local` 参数（`/etc/romdal-helper/policies.d/`）：存储在远端控制面（`nodes.config_json`，供无状态 Spring Boot 控制台查询编辑），仅代表**运行期不可由远端任务修改**，只能通过控制面统一引导脚本 `install.sh`（首次安装或增量注册）下发至目标机 `root` 只读目录。
 * `/etc/romdal-helper/allowed_signers`（`root:root`，`0600`）：OpenSSH 标准格式信任公钥列表，由运维人员手动增删维护。
 * `/var/lib/romdal-helper/rollback/`（`root:root`，`0700`）：存放自更新前上一版本的双二进制快照。
 * `/var/lib/romdal-helper/pending_verify.json`（`root:root`，`0600`）：自更新待健康验证状态标记（记录 `boot_attempts` 与目标版本号）。
@@ -203,24 +203,23 @@ romdal ALL=(root) NOPASSWD: /usr/local/libexec/romdal-helper ""
 1. 认证与引导（`internal/auth`）：
 * 首次注册（`POST /agent/v1/enroll`）：核销短期一次性 `bootstrap_token`，生成全局唯一 `node_id` 与 32 字节密码学随机 `node_token`（数据库仅存 SHA-256 哈希）。
 * 日常轮询（`/agent/v1/poll`、`/agent/v1/ack`、`/agent/v1/releases/...`）：校验单向 HTTPS 服务端证书，Agent 在 Header 携带 `X-Node-ID` 与 `Authorization: Bearer <node_token>`。
-* 凭证吊销与一键重注册/卸载（单 Token 设计）：一期刻意不引入在线 `sys.rekey`（小规模纯拉取架构下，若旧 Token 已泄露则在线轮换无法阻止攻击者抢先拉取新 Token，反而增加双槽状态机与明文 Token 在任务表流转的风险）。节点凭据泄露或需更换时：
-  * 统一在线安装：不存在离线安装脚本。全局 `public_url`（即下发给节点的 `control_url`）、`allowed_signers` 与可选 `ca_cert_pem` 统一配置在 `romdal-control`；调用 `POST /api/v1/bootstrap-tokens` 时必须提供 `config.policies`，控制面生成一次性引导令牌并返回 `curl -fsSL "https://.../bootstrap/v1/install.sh?token=<tok>" | sudo bash`，节点注册时将 `config_json` 持久化到 `nodes` 表（Spring Boot 控制台本身无状态，不额外存储配置）；
-  * 原地重注册：调用 `POST /api/v1/nodes/{node_id}/reenroll-tokens` 默认同事务吊销旧凭证并签发 `reenroll` 令牌；省略的 `config` 字段自动复用 `nodes.config_json`（未传 `policies` 时保留目标机现有策略，传入新 `policies` 时先清空旧 `policies.d/*.yaml` 再全量写入），目标机执行 `reenroll.sh` 后原地复用原 `node_id` 恢复 `ACTIVE` 并轮换 `node_token`；
+* 统一在线引导、增量注册与吊销卸载（单 Token 设计）：一期刻意不引入在线 `sys.rekey`（小规模纯拉取架构下，若旧 Token 已泄露则在线轮换无法阻止攻击者抢先拉取新 Token，反而增加双槽状态机与明文 Token 在任务表流转的风险）。节点全生命周期收敛为统一的 `install` 与 `revoke`：
+  * 统一在线安装与增量注册：不存在离线安装脚本。全局 `public_url`（即下发给节点的 `control_url`）、`allowed_signers` 与可选 `ca_cert_pem` 统一配置在 `romdal-control`；调用 `POST /api/v1/bootstrap-tokens` 获取一次性 `install.sh` 命令。目标机首次执行时生成新 `node_id` 并持久化 `config_json`；若目标机已存在同 `control_url` 的 `credentials.json`，`install.sh` 自动通过 `romdal-agent apply-bootstrap` 执行增量合并（`enabled_actions` 并集、`policies` 新域名追加/同域名集合 Upsert/部分 SAN 重叠拒绝、`--allow-install-over` 防二进制降级、失败自动回滚），随后 `romdal-agent enroll` 在 `agent.lock` 保护下携带原 `node_id` 与旧 `node_token` 向控制面同事务完成增量合并、轮换 `node_token` 并推送 `node.reenrolled`（含 `"incremental": true`）；
   * 吊销与一键卸载：调用 `POST /api/v1/nodes/{node_id}/revoke` 立即清空 `token_hash`、置为 `REVOKED` 秒级封禁并触发 `node.revoked` Webhook；目标机执行 `revoke.sh` 停止服务并彻底卸载二进制、配置、策略与 `romdal` 用户后，回调 `POST /bootstrap/v1/revoke-ack` 触发 `node.uninstalled` Webhook。
 * 北向与 Webhook 鉴权：上层管理控制台调用 `/api/v1/*` 时携带静态 `Authorization: Bearer <admin_api_key>`（服务端采用恒定时间比对）；控制面推送 Webhook 时附带 `X-Romdal-Timestamp`、`X-Romdal-Event-ID`、`X-Romdal-Event-Type` 与 `X-Romdal-Signature: sha256=<HMAC-SHA256(secret, timestamp + "." + raw_body)>` 防重放。
 
 2. SQLite 配置与核心表结构（`internal/store`）：
 * 连接启用 `PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;`，所有写操作经由单写互斥锁或串行通道收敛，彻底消除 `SQLITE_BUSY`。
 * 核心表：
-  * `nodes`：`node_id` (PK), `hostname`, `token_hash`, `status` (`ACTIVE`/`REVOKED`), `capabilities_json`, `config_json`, `current_mode` (`cruise`/`burst`), `agent_version`, `last_seen_at`, `created_at`
-  * `bootstrap_tokens`：`token_hash` (PK), `action` (`install`/`reenroll`/`revoke`), `target_node_id`, `tags_json`, `config_json`, `expires_at`, `used_at`, `created_at`
+  * `nodes`：`node_id` (PK), `hostname`, `token_hash`, `status` (`ACTIVE`/`INACTIVE`/`REVOKED`), `capabilities_json`, `config_json`, `current_mode` (`cruise`/`burst`), `agent_version`, `last_seen_at`, `created_at`
+  * `bootstrap_tokens`：`token_hash` (PK), `action` (`install`/`revoke`), `target_node_id`, `tags_json`, `config_json`, `expires_at`, `used_at`, `created_at`
   * `tasks`：`task_id` (PK), `node_id`, `task_type`, `priority` (INT, `sys.*`=100, 业务任务=0), `remote_params_json`, `result_json`, `status` (`PENDING`/`DISPATCHED`/`ACKED`/`DEAD_LETTER`/`CANCELLED`), `retry_count`, `last_error`, `created_at`, `dispatched_at`, `acked_at`
   * `outbox_events`：`event_id` (PK), `event_type`, `payload_json`, `delivery_status` (`PENDING`/`DELIVERED`/`FAILED`), `retry_count`, `next_retry_at`, `created_at`
   * `releases`：`version` (PK), `bundle_url`, `bundle_path`, `bundle_sha256`, `manifest_json`, `signature_pem`, `created_at`
 * 敏感凭据终态脱敏：任务进入终态（`ACKED`、`DEAD_LETTER`、`CANCELLED`）时，自动将 `tasks.remote_params_json` 中的 `private_key_pem` 替换为 `"[REDACTED]"`，避免私钥长期滞留数据库。
 
 3. 队列调度、能力校验与 Outbox 回推（`internal/scheduler` & `internal/webhook`）：
-* 投递校验与模式协同：上层控制台调用 `POST /api/v1/tasks` 投递任务时，控制面生成唯一 `task_id`，检查节点 `ACTIVE` 状态及 `capabilities_json`（`sys.*` 对所有活跃节点放行；业务动作检查 `enabled_actions` 是否包含该动作，对 `cert.*` 动作还检查 `resources.cert` 是否匹配目标 `domain`，精确优先并支持单级通配符回退）；若 `auto_burst=true` 且节点处于 `cruise`，同事务在队首插入高优先级（`priority=100`）的 `sys.mode(burst)` 指令，同时 `poll` 响应也可携带 `desired_mode` 提示。
+* 投递校验与模式协同：上层控制台调用 `POST /api/v1/tasks` 投递任务时，控制面生成唯一 `task_id`，检查节点 `ACTIVE` 状态及 `capabilities_json`（`sys.*` 对所有活跃节点放行；业务动作检查 `enabled_actions` 是否包含该动作，对 `cert.*` 动作还检查 `resources.cert` 是否匹配目标 `domain`，精确优先并支持单级通配符回退）；若 `auto_burst=true` 且节点处于 `cruise`，同事务在队首插入高优先级（`priority=100`）的 `sys.mode(burst)` 指令，同时 `poll` 响应也可携带 `desired_mode` 提示。控制面同时运行周期性节点活性巡检（`RunLivenessMonitor`），对超过 `2 * (cruise_interval + cruise_jitter)` 未拉取的节点标记为 `INACTIVE` 并触发 `node.inactive`（拦截任务投递与域名发现，但保留凭证），节点恢复拉取后自动切回 `ACTIVE` 并触发 `node.active`。
 * 北向按域名发现：`GET /api/v1/nodes?domain=<domain>` 支持上层控制台直接按域名筛选具备对应能力且处于 `ACTIVE` 状态的节点。
 * 优先级拉取与挂起任务即时重投：`POST /agent/v1/poll` 按 `priority DESC, created_at ASC` 领取未终态任务（`status IN ('PENDING', 'DISPATCHED')`），控制面不设租约锁与重试上限；配合宿主机 `flock` 单实例约束与 Agent 7 天 Executed Journal，保证网络丢包或节点重启下不丢任务、不重复执行，且 Ack 丢包后下一次轮询即可立即补发。
 * 任务状态流转与 Outbox：控制面仅负责单任务下发与状态流转，任务编排由上层 Spring Boot 控制台通过北向 API 与 Webhook 异步事件统一驱动；任务重试计数与 DLQ 判定完全由 Agent 侧 `max_task_retries` 主导。`Ack` 上报 `SUCCEEDED` 转 `ACKED`（发 `task.acked`）、`RETRYING` 保持 `DISPATCHED` 仅更新 `retry_count` 与 `last_error`（不发 Webhook）、`TERMINAL_FAILED` 转 `DEAD_LETTER`（发 `task.dead_letter`）。终态更新与 `outbox_events` 写入在同一 SQLite 事务内完成，后台协程按指数退避推送至控制台 Webhook。
@@ -233,12 +232,12 @@ romdal ALL=(root) NOPASSWD: /usr/local/libexec/romdal-helper ""
   * `GET /agent/v1/releases/{version}` 与 `GET /agent/v1/releases/{version}/bundle`（支持控制面本地目录托管签名归档包，适应完全无外网隔离环境）
 * 北向管理端点（`northbound`）：
   * `POST /api/v1/bootstrap-tokens`
-  * `GET /api/v1/nodes`、`GET /api/v1/nodes/{node_id}`、`POST /api/v1/nodes/{node_id}/reenroll-tokens`、`POST /api/v1/nodes/{node_id}/revoke`、`POST /api/v1/nodes/{node_id}/mode`
+  * `GET /api/v1/nodes`、`GET /api/v1/nodes/{node_id}`、`POST /api/v1/nodes/{node_id}/revoke`、`POST /api/v1/nodes/{node_id}/mode`
   * `POST /api/v1/tasks`、`GET /api/v1/tasks/{task_id}`、`POST /api/v1/tasks/{task_id}/cancel`
   * `POST /api/v1/releases`
   * `GET /healthz`
 * 引导与宿主机清理端点（`bootstrap`，一次性令牌鉴权）：
-  * `GET /bootstrap/v1/install.sh`、`GET /bootstrap/v1/reenroll.sh`、`GET /bootstrap/v1/revoke.sh`、`GET /bootstrap/v1/bundle`、`POST /bootstrap/v1/revoke-ack`
+  * `GET /bootstrap/v1/install.sh`、`GET /bootstrap/v1/revoke.sh`、`GET /bootstrap/v1/bundle`、`POST /bootstrap/v1/revoke-ack`
 
 ---
 

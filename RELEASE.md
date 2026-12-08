@@ -99,7 +99,7 @@ make release-bundle VERSION=0.2.0 SIGN_KEY=/path/to/release_ed25519
 3. 目标机执行 `install.sh`（[control/internal/bootstrap/scripts.go](../control/internal/bootstrap/scripts.go)）完成归档包下载、SHA-256 校验、双二进制与守卫脚本安装、`--self-check` 预检、`enroll` 注册以及 `romdal-agent.timer` 启动。
 
 > [!NOTE]
-> 原地重注册脚本 `reenroll.sh` 仅刷新节点配置、`allowed_signers`、本地策略与节点凭证，**不会**替换二进制文件。
+> 对已接入主机再次执行 `install.sh` 会自动进入增量注册模式：通过 `--allow-install-over` 防止已安装的新版二进制被旧版包意外降级，同时合并 `enabled_actions` 与 `policies` 并复用原 `node_id` 轮换凭证。
 
 #### 场景 B：存量节点在线自更新（`sys.upgrade`）
 

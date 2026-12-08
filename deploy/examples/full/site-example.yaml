@@ -1,5 +1,5 @@
 # cert 模块完整站点本地策略示例（覆盖全部 source:"local" 字段）
-# 生产环境中通常通过控制面北向接口随 bootstrap/reenroll 下发至 /etc/romdal-helper/policies.d/<name>.yaml
+# 生产环境中通常通过控制面北向接口随 install.sh（首次或增量注册）下发至 /etc/romdal-helper/policies.d/<name>.yaml
 cert:
   - # 必填：该站点证书覆盖的域名列表（支持多域名 SAN 与单级通配符如 "*.example.com"）
     domains:

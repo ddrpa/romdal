@@ -42,18 +42,36 @@ func TestEndToEndBinariesOverHTTPS(t *testing.T) {
 	controlBin := filepath.Join(binDir, "romdal-control")
 	agentBin := filepath.Join(binDir, "romdal-agent")
 	helperBin := filepath.Join(binDir, "romdal-helper")
+	agentCfgPath := filepath.Join(root, "agent.yaml")
 
 	for _, b := range []struct {
-		out string
-		pkg string
+		out     string
+		pkg     string
+		ldflags string
 	}{
-		{controlBin, "../control/cmd/romdal-control"},
-		{agentBin, "../agent/cmd/romdal-agent"},
-		{helperBin, "../agent/cmd/romdal-helper"},
+		{controlBin, "../control/cmd/romdal-control", ""},
+		{agentBin, "../agent/cmd/romdal-agent", fmt.Sprintf("-X 'main.agentConfigPath=%s'", agentCfgPath)},
+		{helperBin, "../agent/cmd/romdal-helper", ""},
 	} {
-		cmd := exec.Command("go", "build", "-o", b.out, b.pkg)
+		args := []string{"build"}
+		if b.ldflags != "" {
+			args = append(args, "-ldflags", b.ldflags)
+		}
+		args = append(args, "-o", b.out, b.pkg)
+		cmd := exec.Command("go", args...)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("build %s failed: %v\n%s", b.pkg, err, string(out))
+		}
+	}
+
+	// Verify romdal-agent rejects --config across all entrypoints.
+	for _, args := range [][]string{
+		{"--config", agentCfgPath},
+		{"--self-check", "--config", agentCfgPath},
+		{"enroll", "--config", agentCfgPath, "--token", "dummy"},
+	} {
+		if out, err := exec.Command(agentBin, args...).CombinedOutput(); err == nil {
+			t.Fatalf("expected romdal-agent %v to reject --config, output=%s", args, string(out))
 		}
 	}
 
@@ -175,7 +193,6 @@ esac
 
 	// 5. Write agent.yaml and run `romdal-agent enroll`.
 	stateDir := filepath.Join(root, "agent-state")
-	agentCfgPath := filepath.Join(root, "agent.yaml")
 	agentYAML := fmt.Sprintf(`control_url: "%s"
 ca_cert_path: "%s"
 enabled_actions:
@@ -192,7 +209,7 @@ burst_ttl: 1h
 		t.Fatal(err)
 	}
 
-	enrollOut, err := exec.Command(agentBin, "enroll", "--config", agentCfgPath, "--token", tokData.BootstrapToken).CombinedOutput()
+	enrollOut, err := exec.Command(agentBin, "enroll", "--token", tokData.BootstrapToken).CombinedOutput()
 	if err != nil {
 		t.Fatalf("romdal-agent enroll failed: %v\n%s", err, string(enrollOut))
 	}
@@ -203,7 +220,7 @@ burst_ttl: 1h
 	nodeID := strings.TrimSpace(parts[1])
 
 	// First pulse registers capabilities with control plane.
-	if out, err := exec.Command(agentBin, "--config", agentCfgPath).CombinedOutput(); err != nil {
+	if out, err := exec.Command(agentBin).CombinedOutput(); err != nil {
 		t.Fatalf("first agent pulse failed: %v\n%s", err, string(out))
 	}
 
@@ -261,7 +278,7 @@ burst_ttl: 1h
 	_ = os.WriteFile(statePath, patched, 0600)
 
 	for i := 0; i < 2; i++ {
-		if out, err := exec.Command(agentBin, "--config", agentCfgPath).CombinedOutput(); err != nil {
+		if out, err := exec.Command(agentBin).CombinedOutput(); err != nil {
 			t.Fatalf("agent pulse %d failed: %v\n%s", i+1, err, string(out))
 		}
 	}
@@ -309,7 +326,7 @@ burst_ttl: 1h
 	}
 	revResp.Body.Close()
 
-	if out, err := exec.Command(agentBin, "--config", agentCfgPath).CombinedOutput(); err == nil {
+	if out, err := exec.Command(agentBin).CombinedOutput(); err == nil {
 		t.Fatalf("expected agent pulse to fail after revoke, output=%s", string(out))
 	}
 }
@@ -323,14 +340,21 @@ func TestEndToEndDebugModeOverHTTP(t *testing.T) {
 
 	controlBin := filepath.Join(binDir, "romdal-control")
 	agentBin := filepath.Join(binDir, "romdal-agent")
+	agentCfgPath := filepath.Join(root, "agent.yaml")
 	for _, b := range []struct {
-		out string
-		pkg string
+		out     string
+		pkg     string
+		ldflags string
 	}{
-		{controlBin, "../control/cmd/romdal-control"},
-		{agentBin, "../agent/cmd/romdal-agent"},
+		{controlBin, "../control/cmd/romdal-control", ""},
+		{agentBin, "../agent/cmd/romdal-agent", fmt.Sprintf("-X 'main.agentConfigPath=%s'", agentCfgPath)},
 	} {
-		cmd := exec.Command("go", "build", "-o", b.out, b.pkg)
+		args := []string{"build"}
+		if b.ldflags != "" {
+			args = append(args, "-ldflags", b.ldflags)
+		}
+		args = append(args, "-o", b.out, b.pkg)
+		cmd := exec.Command("go", args...)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("build %s failed: %v\n%s", b.pkg, err, string(out))
 		}
@@ -415,7 +439,6 @@ esac
 
 	// 3. Write agent.yaml with http:// and NO debug_mode -> enroll and --self-check must fail.
 	stateDir := filepath.Join(root, "agent-state")
-	agentCfgPath := filepath.Join(root, "agent.yaml")
 	strictYAML := fmt.Sprintf(`control_url: "%s"
 enabled_actions:
   - cert.challenge.mount
@@ -429,15 +452,15 @@ burst_ttl: 1h
 		t.Fatal(err)
 	}
 
-	if out, err := exec.Command(agentBin, "--self-check", "--config", agentCfgPath).CombinedOutput(); err == nil {
+	if out, err := exec.Command(agentBin, "--self-check").CombinedOutput(); err == nil {
 		t.Fatalf("expected --self-check to reject http:// without debug_mode, output=%s", string(out))
 	}
-	if out, err := exec.Command(agentBin, "enroll", "--config", agentCfgPath, "--token", tokData.BootstrapToken).CombinedOutput(); err == nil {
+	if out, err := exec.Command(agentBin, "enroll", "--token", tokData.BootstrapToken).CombinedOutput(); err == nil {
 		t.Fatalf("expected enroll to reject http:// without --debug, output=%s", string(out))
 	}
 
 	// 4. Run enroll with --debug: stdout has node_id, stderr has WARN INSECURE_HTTP audit log.
-	enrollCmd := exec.Command(agentBin, "enroll", "--config", agentCfgPath, "--token", tokData.BootstrapToken, "--debug")
+	enrollCmd := exec.Command(agentBin, "enroll", "--token", tokData.BootstrapToken, "--debug")
 	var enrollStdout, enrollStderr bytes.Buffer
 	enrollCmd.Stdout = &enrollStdout
 	enrollCmd.Stderr = &enrollStderr
@@ -458,11 +481,11 @@ burst_ttl: 1h
 	if err := os.WriteFile(agentCfgPath, []byte(debugYAML), 0644); err != nil {
 		t.Fatal(err)
 	}
-	if out, err := exec.Command(agentBin, "--self-check", "--config", agentCfgPath).CombinedOutput(); err != nil {
+	if out, err := exec.Command(agentBin, "--self-check").CombinedOutput(); err != nil {
 		t.Fatalf("--self-check with debug_mode: true failed: %v\n%s", err, string(out))
 	}
 
-	pulseCmd := exec.Command(agentBin, "--config", agentCfgPath)
+	pulseCmd := exec.Command(agentBin)
 	var pulseStderr bytes.Buffer
 	pulseCmd.Stderr = &pulseStderr
 	if err := pulseCmd.Run(); err != nil {
@@ -507,7 +530,7 @@ burst_ttl: 1h
 	_ = os.WriteFile(statePath, patched, 0600)
 
 	for i := 0; i < 2; i++ {
-		if out, err := exec.Command(agentBin, "--config", agentCfgPath).CombinedOutput(); err != nil {
+		if out, err := exec.Command(agentBin).CombinedOutput(); err != nil {
 			t.Fatalf("debug agent pulse %d failed: %v\n%s", i+1, err, string(out))
 		}
 	}
@@ -528,7 +551,7 @@ burst_ttl: 1h
 	}
 }
 
-func TestEndToEndBootstrapReenrollAndRevoke(t *testing.T) {
+func TestEndToEndIncrementalInstallAndRevoke(t *testing.T) {
 	root := t.TempDir()
 	binDir := filepath.Join(root, "bin")
 	if err := os.MkdirAll(binDir, 0755); err != nil {
@@ -538,15 +561,22 @@ func TestEndToEndBootstrapReenrollAndRevoke(t *testing.T) {
 	controlBin := filepath.Join(binDir, "romdal-control")
 	agentBin := filepath.Join(binDir, "romdal-agent")
 	helperBin := filepath.Join(binDir, "romdal-helper")
+	agentCfgPath := filepath.Join(root, "agent.yaml")
 	for _, b := range []struct {
-		out string
-		pkg string
+		out     string
+		pkg     string
+		ldflags string
 	}{
-		{controlBin, "../control/cmd/romdal-control"},
-		{agentBin, "../agent/cmd/romdal-agent"},
-		{helperBin, "../agent/cmd/romdal-helper"},
+		{controlBin, "../control/cmd/romdal-control", ""},
+		{agentBin, "../agent/cmd/romdal-agent", fmt.Sprintf("-X 'main.agentConfigPath=%s'", agentCfgPath)},
+		{helperBin, "../agent/cmd/romdal-helper", ""},
 	} {
-		cmd := exec.Command("go", "build", "-o", b.out, b.pkg)
+		args := []string{"build"}
+		if b.ldflags != "" {
+			args = append(args, "-ldflags", b.ldflags)
+		}
+		args = append(args, "-o", b.out, b.pkg)
+		cmd := exec.Command("go", args...)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("build %s failed: %v\n%s", b.pkg, err, string(out))
 		}
@@ -555,6 +585,7 @@ func TestEndToEndBootstrapReenrollAndRevoke(t *testing.T) {
 	whSecret := "e2e-bootstrap-wh-secret"
 	var whMu sync.Mutex
 	var whEvents []string
+	var whPayloads []string
 	whSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		ts := r.Header.Get("X-Romdal-Timestamp")
@@ -569,6 +600,7 @@ func TestEndToEndBootstrapReenrollAndRevoke(t *testing.T) {
 		}
 		whMu.Lock()
 		whEvents = append(whEvents, r.Header.Get("X-Romdal-Event-Type"))
+		whPayloads = append(whPayloads, string(body))
 		whMu.Unlock()
 		w.WriteHeader(http.StatusOK)
 	}))
@@ -676,25 +708,25 @@ func TestEndToEndBootstrapReenrollAndRevoke(t *testing.T) {
 	}
 	badTokResp.Body.Close()
 
-	// 1. Stateless SpringBoot console submits per-node config (policies) to Northbound API.
-	bootPayload, _ := json.Marshal(map[string]any{
+	// 1. Fresh install for Domain A (DNS-verified externally -> only cert.deploy enabled).
+	bootPayloadA, _ := json.Marshal(map[string]any{
 		"ttl_seconds": 300,
 		"tags":        map[string]string{"env": "prod"},
 		"config": map[string]any{
-			"enabled_actions": []string{"cert.challenge.mount", "cert.deploy"},
+			"enabled_actions": []string{"cert.deploy"},
 			"policies": map[string]any{
-				"site-e2e": map[string]any{
+				"default": map[string]any{
 					"cert": []map[string]any{
 						{
-							"domains":       []string{"e2e.example.com"},
-							"challenge_dir": "/var/www/e2e",
+							"domains":  []string{"a.example.com"},
+							"cert_dir": "/etc/nginx/ssl/a.example.com",
 						},
 					},
 				},
 			},
 		},
 	})
-	tokReq, _ := http.NewRequest(http.MethodPost, baseURL+"/api/v1/bootstrap-tokens", bytes.NewReader(bootPayload))
+	tokReq, _ := http.NewRequest(http.MethodPost, baseURL+"/api/v1/bootstrap-tokens", bytes.NewReader(bootPayloadA))
 	tokReq.Header.Set("Authorization", "Bearer "+adminKey)
 	tokReq.Header.Set("Content-Type", "application/json")
 	tokResp, err := httpClient.Do(tokReq)
@@ -734,32 +766,65 @@ func TestEndToEndBootstrapReenrollAndRevoke(t *testing.T) {
 		t.Fatalf("install.sh missing bundle sha256 %s", hex.EncodeToString(bSum[:]))
 	}
 
-	// 3. Enroll agent using bootstrap token, then verify token is consumed (401 on replay).
-	shimHelper := filepath.Join(root, "shim-helper.sh")
-	_ = os.WriteFile(shimHelper, []byte(`#!/bin/sh
-req="$(cat)"
-req_id="$(printf '%s' "$req" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')"
-action="$(printf '%s' "$req" | sed -n 's/.*"action":"\([^"]*\)".*/\1/p')"
-if [ "$action" = "sys.verify_health" ]; then
-  printf '{"request_id":"%s","ok":true,"data":{"healthy":true},"duration_ms":1}\n' "$req_id"
-else
-  printf '{"request_id":"%s","ok":true,"data":{"resources":{"cert":["e2e.example.com"]}},"duration_ms":1}\n' "$req_id"
-fi
-`), 0755)
+	// 3. Apply incoming config on host + enroll Domain A.
+	policiesDir := filepath.Join(root, "policies.d")
 	stateDir := filepath.Join(root, "agent-state")
-	agentCfgPath := filepath.Join(root, "agent.yaml")
-	_ = os.WriteFile(agentCfgPath, []byte(fmt.Sprintf(`control_url: "%s"
-ca_cert_path: "%s"
-enabled_actions:
-  - cert.challenge.mount
-  - cert.deploy
-  - cert.challenge.cleanup
-state_dir: "%s"
-helper_bin_path: "%s"
-use_sudo: false
-`, baseURL, tlsCertPath, stateDir, shimHelper)), 0644)
+	credsPath := filepath.Join(stateDir, "identity", "credentials.json")
 
-	enrollOut, err := exec.Command(agentBin, "enroll", "--config", agentCfgPath, "--token", tokOut.BootstrapToken).CombinedOutput()
+	shimHelper := filepath.Join(root, "shim-helper.sh")
+	_ = os.WriteFile(shimHelper, []byte(fmt.Sprintf(`#!/bin/sh
+req="$(cat)"
+req_id="$(printf '%%s' "$req" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')"
+action="$(printf '%%s' "$req" | sed -n 's/.*"action":"\([^"]*\)".*/\1/p')"
+if [ "$action" = "sys.verify_health" ]; then
+  printf '{"request_id":"%%s","ok":true,"data":{"healthy":true},"duration_ms":1}\n' "$req_id"
+elif [ "$action" = "sys.capabilities" ]; then
+  if grep -q "b.example.com" "%s"/*.yaml 2>/dev/null; then
+    printf '{"request_id":"%%s","ok":true,"data":{"resources":{"cert":["a.example.com","b.example.com"]}},"duration_ms":1}\n' "$req_id"
+  else
+    printf '{"request_id":"%%s","ok":true,"data":{"resources":{"cert":["a.example.com"]}},"duration_ms":1}\n' "$req_id"
+  fi
+else
+  printf '{"request_id":"%%s","ok":true,"data":{},"duration_ms":1}\n' "$req_id"
+fi
+`, policiesDir)), 0755)
+
+	writeIncomingFile := func(path string, cfg map[string]any) {
+		b, _ := json.Marshal(map[string]any{
+			"control_url": baseURL,
+			"has_ca":      false,
+			"config":      cfg,
+		})
+		if err := os.WriteFile(path, b, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	incPathA := filepath.Join(root, "incoming-a.json")
+	writeIncomingFile(incPathA, map[string]any{
+		"enabled_actions": []string{"cert.deploy"},
+		"policies": map[string]any{
+			"default": map[string]any{
+				"cert": []map[string]any{{"domains": []string{"a.example.com"}, "cert_dir": "/etc/nginx/ssl/a.example.com"}},
+			},
+		},
+	})
+	if out, err := exec.Command(agentBin, "apply-bootstrap",
+		"--incoming", incPathA,
+		"--agent-config", agentCfgPath,
+		"--policies-dir", policiesDir,
+		"--credentials", credsPath,
+		"--state-dir", stateDir,
+		"--helper-bin", shimHelper,
+		"--no-sudo",
+		"--skip-chown",
+	).CombinedOutput(); err != nil {
+		t.Fatalf("apply-bootstrap (fresh) failed: %v\n%s", err, string(out))
+	}
+	// Point agent.yaml ca_cert_path to test CA so romdal-agent TLS trusts self-signed control.
+	agentYAMLBytes, _ := os.ReadFile(agentCfgPath)
+	_ = os.WriteFile(agentCfgPath, []byte(strings.ReplaceAll(string(agentYAMLBytes), `ca_cert_path: ""`, fmt.Sprintf(`ca_cert_path: %q`, tlsCertPath))), 0644)
+
+	enrollOut, err := exec.Command(agentBin, "enroll", "--token", tokOut.BootstrapToken).CombinedOutput()
 	if err != nil {
 		t.Fatalf("enroll failed: %v\n%s", err, string(enrollOut))
 	}
@@ -771,7 +836,112 @@ use_sudo: false
 	}
 	replayResp.Body.Close()
 
-	// 3b. Verify GET /api/v1/nodes/{node_id} returns persisted config & policies.
+	// Verify removed reenroll-tokens returns 404.
+	reRemovedReq, _ := http.NewRequest(http.MethodPost, baseURL+"/api/v1/nodes/"+nodeID+"/reenroll-tokens", strings.NewReader(`{}`))
+	reRemovedReq.Header.Set("Authorization", "Bearer "+adminKey)
+	reRemovedResp, err := httpClient.Do(reRemovedReq)
+	if err != nil || reRemovedResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for removed reenroll-tokens, got err=%v resp=%+v", err, reRemovedResp)
+	}
+	reRemovedResp.Body.Close()
+
+	// 4. Incremental install for Domain B (same "default" policy key + GlobalSign HTTP challenge actions).
+	bootPayloadB, _ := json.Marshal(map[string]any{
+		"ttl_seconds": 300,
+		"config": map[string]any{
+			"enabled_actions": []string{"cert.challenge.mount", "cert.deploy", "cert.challenge.cleanup"},
+			"policies": map[string]any{
+				"default": map[string]any{
+					"cert": []map[string]any{
+						{
+							"domains":       []string{"b.example.com"},
+							"challenge_dir": "/var/www/b/.well-known/acme-challenge",
+							"cert_dir":      "/etc/nginx/ssl/b.example.com",
+						},
+					},
+				},
+			},
+		},
+	})
+	tokReqB, _ := http.NewRequest(http.MethodPost, baseURL+"/api/v1/bootstrap-tokens", bytes.NewReader(bootPayloadB))
+	tokReqB.Header.Set("Authorization", "Bearer "+adminKey)
+	tokReqB.Header.Set("Content-Type", "application/json")
+	tokRespB, err := httpClient.Do(tokReqB)
+	if err != nil || tokRespB.StatusCode != http.StatusCreated {
+		t.Fatalf("create bootstrap token B failed: err=%v resp=%+v", err, tokRespB)
+	}
+	var tokOutB struct {
+		BootstrapToken string `json:"bootstrap_token"`
+		ScriptURL      string `json:"script_url"`
+	}
+	_ = json.NewDecoder(tokRespB.Body).Decode(&tokOutB)
+	tokRespB.Body.Close()
+
+	// Save old credentials before incremental enroll to verify rotation invalidates old token.
+	oldCredsBytes, _ := os.ReadFile(credsPath)
+	var oldCreds struct {
+		NodeID    string `json:"node_id"`
+		NodeToken string `json:"node_token"`
+	}
+	_ = json.Unmarshal(oldCredsBytes, &oldCreds)
+
+	incPathB := filepath.Join(root, "incoming-b.json")
+	writeIncomingFile(incPathB, map[string]any{
+		"enabled_actions": []string{"cert.challenge.mount", "cert.deploy", "cert.challenge.cleanup"},
+		"policies": map[string]any{
+			"default": map[string]any{
+				"cert": []map[string]any{
+					{
+						"domains":       []string{"b.example.com"},
+						"challenge_dir": "/var/www/b/.well-known/acme-challenge",
+						"cert_dir":      "/etc/nginx/ssl/b.example.com",
+					},
+				},
+			},
+		},
+	})
+	applyOutB, err := exec.Command(agentBin, "apply-bootstrap",
+		"--incoming", incPathB,
+		"--agent-config", agentCfgPath,
+		"--policies-dir", policiesDir,
+		"--credentials", credsPath,
+		"--skip-chown",
+	).CombinedOutput()
+	if err != nil {
+		t.Fatalf("apply-bootstrap (incremental) failed: %v\n%s", err, string(applyOutB))
+	}
+	if !strings.Contains(string(applyOutB), "mode=incremental") {
+		t.Fatalf("expected incremental mode output, got %q", string(applyOutB))
+	}
+	// Restore test CA path in agent.yaml (since HasCA was false in incoming payload).
+	agentYAMLBytesB, _ := os.ReadFile(agentCfgPath)
+	_ = os.WriteFile(agentCfgPath, []byte(strings.ReplaceAll(string(agentYAMLBytesB), `ca_cert_path: ""`, fmt.Sprintf(`ca_cert_path: %q`, tlsCertPath))), 0644)
+
+	incEnrollOut, err := exec.Command(agentBin, "enroll", "--token", tokOutB.BootstrapToken).CombinedOutput()
+	if err != nil {
+		t.Fatalf("incremental enroll failed: %v\n%s", err, string(incEnrollOut))
+	}
+	incNodeID := strings.TrimSpace(strings.Split(string(incEnrollOut), "node_id=")[1])
+	if incNodeID != nodeID {
+		t.Fatalf("expected incremental enroll to preserve node_id %s, got %s", nodeID, incNodeID)
+	}
+
+	// Old node_token must be rejected by poll.
+	oldPollReq, _ := http.NewRequest(http.MethodPost, baseURL+"/agent/v1/poll", strings.NewReader(`{}`))
+	oldPollReq.Header.Set("X-Node-ID", oldCreds.NodeID)
+	oldPollReq.Header.Set("Authorization", "Bearer "+oldCreds.NodeToken)
+	oldPollResp, err := httpClient.Do(oldPollReq)
+	if err != nil || oldPollResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected old token to fail poll with 401, got err=%v resp=%+v", err, oldPollResp)
+	}
+	oldPollResp.Body.Close()
+
+	// New node_token succeeds on agent pulse.
+	if out, err := exec.Command(agentBin).CombinedOutput(); err != nil {
+		t.Fatalf("agent pulse after incremental enroll failed: %v\n%s", err, string(out))
+	}
+
+	// Verify node config & domain discovery for both Domain A and Domain B.
 	getNodeReq, _ := http.NewRequest(http.MethodGet, baseURL+"/api/v1/nodes/"+nodeID, nil)
 	getNodeReq.Header.Set("Authorization", "Bearer "+adminKey)
 	getNodeResp, err := httpClient.Do(getNodeReq)
@@ -783,94 +953,45 @@ use_sudo: false
 	}
 	_ = json.NewDecoder(getNodeResp.Body).Decode(&nodeView)
 	getNodeResp.Body.Close()
-	if len(nodeView.Config.Policies) != 1 || nodeView.Config.Policies["site-e2e"] == nil {
-		t.Fatalf("expected persisted site-e2e policy on node, got %+v", nodeView.Config)
+	if len(nodeView.Config.EnabledActions) != 3 || nodeView.Config.Policies["default"] == nil {
+		t.Fatalf("expected merged 3 actions and default policy, got %+v", nodeView.Config)
+	}
+	for _, dom := range []string{"a.example.com", "b.example.com"} {
+		dReq, _ := http.NewRequest(http.MethodGet, baseURL+"/api/v1/nodes?domain="+dom, nil)
+		dReq.Header.Set("Authorization", "Bearer "+adminKey)
+		dResp, err := httpClient.Do(dReq)
+		if err != nil || dResp.StatusCode != http.StatusOK {
+			t.Fatalf("domain discovery %s failed: err=%v resp=%+v", dom, err, dResp)
+		}
+		var dOut struct {
+			Nodes []struct {
+				NodeID string `json:"node_id"`
+			} `json:"nodes"`
+		}
+		_ = json.NewDecoder(dResp.Body).Decode(&dOut)
+		dResp.Body.Close()
+		if len(dOut.Nodes) != 1 || dOut.Nodes[0].NodeID != nodeID {
+			t.Fatalf("expected domain %s discovery to return [%s], got %+v", dom, nodeID, dOut.Nodes)
+		}
 	}
 
-	// 4. Issue re-enroll token -> old credential immediately rejected -> re-enroll keeps same node_id.
-	reReq, _ := http.NewRequest(http.MethodPost, baseURL+"/api/v1/nodes/"+nodeID+"/reenroll-tokens", strings.NewReader(`{"ttl_seconds":300}`))
-	reReq.Header.Set("Authorization", "Bearer "+adminKey)
-	reReq.Header.Set("Content-Type", "application/json")
-	reResp, err := httpClient.Do(reReq)
-	if err != nil || reResp.StatusCode != http.StatusCreated {
-		t.Fatalf("reenroll-tokens failed: err=%v resp=%+v", err, reResp)
-	}
-	var reOut struct {
-		BootstrapToken string `json:"bootstrap_token"`
-		ScriptURL      string `json:"script_url"`
-	}
-	_ = json.NewDecoder(reResp.Body).Decode(&reOut)
-	reResp.Body.Close()
-
-	if out, err := exec.Command(agentBin, "--config", agentCfgPath).CombinedOutput(); err == nil {
-		t.Fatalf("expected old credential to fail after reenroll-tokens, output=%s", string(out))
-	}
-
-	reScResp, err := httpClient.Get(reOut.ScriptURL)
-	if err != nil || reScResp.StatusCode != http.StatusOK {
-		t.Fatalf("GET reenroll.sh failed: err=%v resp=%+v", err, reScResp)
-	}
-	reScBytes, _ := io.ReadAll(reScResp.Body)
-	reScResp.Body.Close()
-	assertBashSyntaxE2E(t, string(reScBytes))
-	if strings.Contains(string(reScBytes), "rm -f /etc/romdal-helper/policies.d/*.yaml") {
-		t.Fatal("expected reenroll without policies NOT to clear policies.d")
-	}
-
-	reEnrollOut, err := exec.Command(agentBin, "enroll", "--config", agentCfgPath, "--token", reOut.BootstrapToken, "--force").CombinedOutput()
-	if err != nil {
-		t.Fatalf("force re-enroll failed: %v\n%s", err, string(reEnrollOut))
-	}
-	reNodeID := strings.TrimSpace(strings.Split(string(reEnrollOut), "node_id=")[1])
-	if reNodeID != nodeID {
-		t.Fatalf("expected re-enroll to preserve node_id %s, got %s", nodeID, reNodeID)
-	}
-	if out, err := exec.Command(agentBin, "--config", agentCfgPath).CombinedOutput(); err != nil {
-		t.Fatalf("agent pulse after re-enroll failed: %v\n%s", err, string(out))
-	}
-
-	// 4b. Issue re-enroll token WITH new policies -> reenroll.sh clears old policies.d, and node config updates on enroll.
-	re2Body := `{"ttl_seconds":300,"config":{"policies":{"site-v2":{"cert":[{"domains":["v2.example.com"],"challenge_dir":"/var/www/v2"}]}}}}`
-	re2Req, _ := http.NewRequest(http.MethodPost, baseURL+"/api/v1/nodes/"+nodeID+"/reenroll-tokens", strings.NewReader(re2Body))
-	re2Req.Header.Set("Authorization", "Bearer "+adminKey)
-	re2Req.Header.Set("Content-Type", "application/json")
-	re2Resp, err := httpClient.Do(re2Req)
-	if err != nil || re2Resp.StatusCode != http.StatusCreated {
-		t.Fatalf("reenroll-tokens (with policies) failed: err=%v resp=%+v", err, re2Resp)
-	}
-	var re2Out struct {
-		BootstrapToken string `json:"bootstrap_token"`
-		ScriptURL      string `json:"script_url"`
-	}
-	_ = json.NewDecoder(re2Resp.Body).Decode(&re2Out)
-	re2Resp.Body.Close()
-
-	re2ScResp, err := httpClient.Get(re2Out.ScriptURL)
-	if err != nil || re2ScResp.StatusCode != http.StatusOK {
-		t.Fatalf("GET reenroll.sh (with policies) failed: err=%v resp=%+v", err, re2ScResp)
-	}
-	re2ScBytes, _ := io.ReadAll(re2ScResp.Body)
-	re2ScResp.Body.Close()
-	assertBashSyntaxE2E(t, string(re2ScBytes))
-	if !strings.Contains(string(re2ScBytes), "rm -f /etc/romdal-helper/policies.d/*.yaml /etc/romdal-helper/policies.d/*.yml") {
-		t.Fatal("expected reenroll.sh with policies to clear old policies.d")
-	}
-	if out, err := exec.Command(agentBin, "enroll", "--config", agentCfgPath, "--token", re2Out.BootstrapToken, "--force").CombinedOutput(); err != nil {
-		t.Fatalf("second force re-enroll failed: %v\n%s", err, string(out))
-	}
-	getNodeReq2, _ := http.NewRequest(http.MethodGet, baseURL+"/api/v1/nodes/"+nodeID, nil)
-	getNodeReq2.Header.Set("Authorization", "Bearer "+adminKey)
-	getNodeResp2, err := httpClient.Do(getNodeReq2)
-	if err != nil || getNodeResp2.StatusCode != http.StatusOK {
-		t.Fatalf("GET node after second reenroll failed: err=%v resp=%+v", err, getNodeResp2)
-	}
-	var nodeView2 struct {
-		Config protocol.BootstrapConfig `json:"config"`
-	}
-	_ = json.NewDecoder(getNodeResp2.Body).Decode(&nodeView2)
-	getNodeResp2.Body.Close()
-	if nodeView2.Config.Policies["site-v2"] == nil || nodeView2.Config.Policies["site-e2e"] != nil || len(nodeView2.Config.EnabledActions) != 2 {
-		t.Fatalf("expected updated site-v2 policy and preserved enabled_actions, got %+v", nodeView2.Config)
+	// 4b. Partial SAN overlap is rejected by apply-bootstrap (preserving disk) AND by API (409 without consuming token).
+	incPathConflict := filepath.Join(root, "incoming-conflict.json")
+	writeIncomingFile(incPathConflict, map[string]any{
+		"policies": map[string]any{
+			"conflict": map[string]any{
+				"cert": []map[string]any{{"domains": []string{"a.example.com", "extra.example.com"}, "cert_dir": "/tmp/x"}},
+			},
+		},
+	})
+	if out, err := exec.Command(agentBin, "apply-bootstrap",
+		"--incoming", incPathConflict,
+		"--agent-config", agentCfgPath,
+		"--policies-dir", policiesDir,
+		"--credentials", credsPath,
+		"--skip-chown",
+	).CombinedOutput(); err == nil {
+		t.Fatalf("expected apply-bootstrap to reject partial SAN overlap, got success:\n%s", string(out))
 	}
 
 	// 5. Revoke (which returns full host uninstall script) + revoke-ack.
@@ -938,11 +1059,15 @@ use_sudo: false
 	}
 	whMu.Lock()
 	joined := strings.Join(whEvents, ",")
+	allPayloads := strings.Join(whPayloads, "\n")
 	whMu.Unlock()
 	for _, w := range wantEvents {
 		if !strings.Contains(joined, w) {
 			t.Fatalf("expected webhook event %q in %v", w, whEvents)
 		}
+	}
+	if !strings.Contains(allPayloads, `"incremental":true`) {
+		t.Fatalf("expected node.reenrolled webhook payload to contain incremental:true, got:\n%s", allPayloads)
 	}
 }
 

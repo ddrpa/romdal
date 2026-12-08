@@ -135,7 +135,7 @@ curl -fsSL "https://control.example.com:8443/bootstrap/v1/install.sh?token=<BOOT
 在目标机以 `root` 或 `sudo bash` 执行上述返回的一键命令即可自动完成：二进制拉取与 SHA-256 校验、`romdal` 账号与隔离目录初始化、全局 `control_url` / `ca.crt` / `allowed_signers` 与节点 `agent.yaml` / `policies.d/*.yaml` 落盘、`--self-check` 预检、`enroll` 注册（同时将节点 `config` 持久化至控制面 `nodes` 表）以及启用 `romdal-agent.timer`。
 
 > [!NOTE]
-> `source:"local"` 参数（如 `domains`、`challenge_dir`、`cert_dir`、`challenge_owner`、`cert_owner`）存储在远端控制面（`nodes.config_json`），仅代表**运行期不可由远端任务修改**，只能通过安装或原地重注册（`reenroll.sh`）由目标机 `root` 确认落盘。
+> `source:"local"` 参数（如 `domains`、`challenge_dir`、`cert_dir`、`challenge_owner`、`cert_owner`）存储在远端控制面（`nodes.config_json`），仅代表**运行期不可由远端任务修改**，只能通过统一的 `install.sh`（首次安装或增量注册）由目标机 `root` 确认落盘。
 
 ### 4. 投递证书轮换任务示例
 
@@ -193,10 +193,9 @@ curl -sS -X POST https://control.example.com:8443/api/v1/tasks \
 | 方法与路径 | 说明 |
 | :--- | :--- |
 | `GET /healthz` | 健康检查（免鉴权） |
-| `POST /api/v1/bootstrap-tokens` | 签发短期一次性引导注册令牌（`config.policies` 必填；结合控制面全局配置生成一键安装命令） |
+| `POST /api/v1/bootstrap-tokens` | 签发短期一次性引导安装令牌（`config.policies` 在启用 `cert.*` 时必填；同一命令同时支持首次接入与已有节点增量注册） |
 | `GET /api/v1/nodes` | 查询节点列表、能力视图与持久化配置（支持 `?domain=<domain>` 按域名筛选活跃节点） |
 | `GET /api/v1/nodes/{node_id}` | 查询单个节点详情（含持久化 `config` 与 `policies`） |
-| `POST /api/v1/nodes/{node_id}/reenroll-tokens` | 签发原地重注册令牌（默认立即吊销旧凭证，复用原 `node_id`；未传 `policies` 保留现有策略，传入 `policies` 则先清空再全量同步） |
 | `POST /api/v1/nodes/{node_id}/revoke` | 立即吊销节点凭证，并返回宿主机一键卸载命令 |
 | `POST /api/v1/nodes/{node_id}/mode` | 下发高优先级 `sys.mode` 切换指令（`cruise`/`burst`） |
 | `POST /api/v1/tasks` | 投递单任务（支持 `auto_burst` 唤醒节点，编排由上层控制台负责） |
@@ -212,17 +211,16 @@ curl -sS -X POST https://control.example.com:8443/api/v1/tasks \
 * `GET /agent/v1/releases/{version}`
 * `GET /agent/v1/releases/{version}/bundle`
 
-### Bootstrap 一键安装/重注册/吊销端点（一次性令牌鉴权）
+### Bootstrap 一键安装/增量注册/吊销端点（一次性令牌鉴权）
 
 * `GET /bootstrap/v1/install.sh?token=<tok>`
-* `GET /bootstrap/v1/reenroll.sh?token=<tok>`
 * `GET /bootstrap/v1/revoke.sh?token=<tok>`
 * `GET /bootstrap/v1/bundle?token=<tok>`
 * `POST /bootstrap/v1/revoke-ack`
 
 ### Webhook 异步回推校验
 
-控制面通过 Outbox 事务表以指数退避推送事件（`node.enrolled`、`node.reenrolled`、`node.revoked`、`node.uninstalled`、`task.created`、`task.acked`、`task.dead_letter`、`task.cancelled`），请求头附带：
+控制面通过 Outbox 事务表以指数退避推送事件（`node.enrolled`、`node.reenrolled`、`node.revoked`、`node.uninstalled`、`node.inactive`、`node.active`、`task.created`、`task.acked`、`task.dead_letter`、`task.cancelled`），请求头附带：
 * `X-Romdal-Timestamp`：Unix 秒级时间戳
 * `X-Romdal-Event-ID`：事件唯一 ID
 * `X-Romdal-Event-Type`：事件类型
@@ -243,16 +241,13 @@ curl -sS -X POST https://control.example.com:8443/api/v1/tasks \
 | `/var/lib/romdal-helper/rollback/` | `root:root` `0700` | 自更新上一版本双二进制与默认策略快照 |
 | `/usr/local/libexec/romdal-boot-guard.sh` | `root:root` `0755` | Systemd `ExecStartPre` 静态启动回滚守卫 |
 
-### 节点吊销与原地重注册
+### 节点增量注册与吊销
 
-一期采用单 Token 设计。若节点凭证怀疑泄露、需要下线或重新注册：
-1. **吊销与卸载**：调用 `POST /api/v1/nodes/{node_id}/revoke`，服务端立即封禁旧凭证并触发 `node.revoked`；在目标机执行返回的命令即可彻底卸载本地二进制、配置、策略与 `romdal` 用户，并回调触发 `node.uninstalled`：
+一期采用单 Token 设计，节点生命周期收敛为统一的 **`install`**（首次接入 + 增量合并）与 **`revoke`**（吊销 + 彻底卸载）：
+1. **增量注册（同一主机追加新域名/动作，复用原 `node_id`）**：无需区分首次或二次接入，直接再次调用 `POST /api/v1/bootstrap-tokens` 提交本次新增的配置并在目标机执行返回的 `install.sh` 命令。脚本与控制面会自动检测本地已有 `credentials.json`（校验同一 `control_url`），对 `enabled_actions` 取并集、对 `policies` 增量合并（新域名追加、同域名集合 Upsert 覆盖、部分 SAN 重叠拒绝并自动回滚），在 `agent.lock` 保护下安全轮换 `node_token`，并回推 `node.reenrolled`（含 `"incremental": true`）。
+2. **吊销与卸载**：若节点需要下线或凭证怀疑泄露，调用 `POST /api/v1/nodes/{node_id}/revoke`，服务端立即封禁旧凭证并触发 `node.revoked`；在目标机执行返回的命令即可彻底卸载本地二进制、配置、策略与 `romdal` 用户，并回调触发 `node.uninstalled`：
    ```bash
    curl -fsSL "https://control.example.com:8443/bootstrap/v1/revoke.sh?token=<REVOKE_TOKEN>" | sudo bash
-   ```
-2. **原地重新注册（复用原 `node_id`）**：调用 `POST /api/v1/nodes/{node_id}/reenroll-tokens`（默认立即吊销旧凭证，`config` 可选；省略字段自动复用控制面持久化配置，若传入新 `policies` 则清空目标机旧 `policies.d/*.yaml` 后全量写入），在目标机执行返回的命令完成原地重注册：
-   ```bash
-   curl -fsSL "https://control.example.com:8443/bootstrap/v1/reenroll.sh?token=<REENROLL_TOKEN>" | sudo bash
    ```
 
 ### 查看审计日志
@@ -269,10 +264,10 @@ journalctl -u romdal-agent.service -n 100 --no-pager
 
 在本地开发或跨主机联调需要直连明文 `http://` 控制面时，可显式开启调试模式（**严禁用于生产环境**：开启后 `bootstrap_token`、`node_token` 及 `cert.deploy` 下发的私钥均会明文传输，每次启动与注册均会在 `stderr` 输出 `WARN` 级 `INSECURE_HTTP` 审计告警）：
 
-1. **控制面引导方式**（推荐用于长期调试节点及 Systemd 定时器唤醒）：在 `romdal-control` 配置 `public_url: "http://..."`，并在调用 `POST /api/v1/bootstrap-tokens`（或 `reenroll-tokens`）时设置 `"debug_mode": true`，自动生成含 `debug_mode: true` 的 `/etc/romdal/agent.yaml`。
+1. **控制面引导方式**（推荐用于长期调试节点及 Systemd 定时器唤醒）：在 `romdal-control` 配置 `public_url: "http://..."`，并在调用 `POST /api/v1/bootstrap-tokens` 时设置 `"debug_mode": true`，自动生成含 `debug_mode: true` 的 `/etc/romdal/agent.yaml`。
 2. **命令行临时覆盖**：注册或手工单次执行时传入 `--debug`：
    ```bash
-   romdal-agent enroll --config /etc/romdal/agent.yaml --token "<BOOTSTRAP_TOKEN>" --debug
-   romdal-agent --config /etc/romdal/agent.yaml --debug
+   romdal-agent enroll --token "<BOOTSTRAP_TOKEN>" --debug
+   romdal-agent --debug
    ```
 3. **控制面反向代理部署**：`romdal-control` 在省略 `tls_cert_file` 与 `tls_key_file` 时会以明文 HTTP 启动，适合部署在 Nginx 等终结 TLS 的反向代理后方；若仅配置其中一项则会启动报错退出。

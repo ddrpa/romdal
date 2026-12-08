@@ -50,7 +50,6 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	apiMux.HandleFunc("POST /api/v1/bootstrap-tokens", h.handleCreateBootstrapToken)
 	apiMux.HandleFunc("GET /api/v1/nodes", h.handleListNodes)
 	apiMux.HandleFunc("GET /api/v1/nodes/{node_id}", h.handleGetNode)
-	apiMux.HandleFunc("POST /api/v1/nodes/{node_id}/reenroll-tokens", h.handleCreateReenrollToken)
 	apiMux.HandleFunc("POST /api/v1/nodes/{node_id}/revoke", h.handleRevokeNode)
 	apiMux.HandleFunc("POST /api/v1/nodes/{node_id}/mode", h.handleNodeMode)
 	apiMux.HandleFunc("POST /api/v1/tasks", h.handleSubmitTask)
@@ -180,64 +179,6 @@ func (h *Handler) handleGetNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, n)
-}
-
-func (h *Handler) handleCreateReenrollToken(w http.ResponseWriter, r *http.Request) {
-	nodeID := r.PathValue("node_id")
-	var req struct {
-		TTLSeconds     int                      `json:"ttl_seconds"`
-		RevokeExisting *bool                    `json:"revoke_existing"`
-		Tags           map[string]string        `json:"tags"`
-		Config         protocol.BootstrapConfig `json:"config"`
-	}
-	if err := decodeOptionalJSON(w, r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid json")
-		return
-	}
-	if err := bootstrap.ValidateConfig(req.Config); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	baseURL := bootstrap.ResolveBaseURL(h.bootstrapOpts.PublicURL, r)
-	if req.Config.DebugMode != nil {
-		if err := bootstrap.ValidateControlURLForDebug(baseURL, req.Config.DebugMode); err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-	}
-	revokeExisting := true
-	if req.RevokeExisting != nil {
-		revokeExisting = *req.RevokeExisting
-	}
-	ttl := 15 * time.Minute
-	if req.TTLSeconds > 0 {
-		ttl = time.Duration(req.TTLSeconds) * time.Second
-	}
-	tok, exp, err := h.store.CreateBootstrapTokenWithSpec(r.Context(), store.CreateBootstrapTokenInput{
-		Action:         protocol.BootstrapActionReenroll,
-		TargetNodeID:   nodeID,
-		Tags:           req.Tags,
-		Config:         req.Config,
-		TTL:            ttl,
-		RevokeExisting: revokeExisting,
-	})
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "node not found")
-			return
-		}
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	scriptURL := h.buildScriptURL(r, "/bootstrap/v1/reenroll.sh", tok)
-	writeJSON(w, http.StatusCreated, map[string]any{
-		"node_id":         nodeID,
-		"bootstrap_token": tok,
-		"action":          protocol.BootstrapActionReenroll,
-		"expires_at":      exp,
-		"script_url":      scriptURL,
-		"command":         `curl -fsSL "` + scriptURL + `" | sudo bash`,
-	})
 }
 
 func (h *Handler) handleRevokeNode(w http.ResponseWriter, r *http.Request) {

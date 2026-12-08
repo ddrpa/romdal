@@ -79,9 +79,11 @@ type TaskEnvelope struct {
 
 // EnrollRequest is sent by romdal-agent to POST /agent/v1/enroll.
 type EnrollRequest struct {
-	BootstrapToken string           `json:"bootstrap_token"`
-	Hostname       string           `json:"hostname"`
-	Capabilities   NodeCapabilities `json:"capabilities"`
+	BootstrapToken    string           `json:"bootstrap_token"`
+	Hostname          string           `json:"hostname"`
+	Capabilities      NodeCapabilities `json:"capabilities"`
+	ExistingNodeID    string           `json:"existing_node_id,omitempty"`
+	ExistingNodeToken string           `json:"existing_node_token,omitempty"`
 }
 
 // EnrollResponse is returned by POST /agent/v1/enroll.
@@ -151,7 +153,7 @@ func ScrubSensitiveParams(taskType string, raw json.RawMessage) json.RawMessage 
 		return raw
 	}
 	changed := false
-	for _, key := range []string{"private_key_pem", "node_token", "bootstrap_token"} {
+	for _, key := range []string{"private_key_pem", "node_token", "bootstrap_token", "existing_node_token"} {
 		if _, ok := m[key]; ok {
 			m[key] = "[REDACTED]"
 			changed = true

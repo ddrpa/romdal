@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -23,8 +24,24 @@ var (
 	ErrNotFound            = errors.New("not found")
 	ErrConflict            = errors.New("conflict")
 	ErrInvalidBootstrapTok = errors.New("invalid or expired bootstrap token")
+	ErrInvalidNodeCreds    = errors.New("invalid existing node credentials")
 	ErrNodeRevoked         = errors.New("node is revoked")
+	ErrNodeInactive        = errors.New("node is inactive")
 )
+
+// NodeInactiveAfter returns the inactivity threshold for a node:
+// 2 * (cruise_interval + cruise_jitter), defaulting to 2h10m.
+func NodeInactiveAfter(cfg protocol.BootstrapConfig) time.Duration {
+	interval := time.Hour
+	if d, err := time.ParseDuration(cfg.CruiseInterval); err == nil && d > 0 {
+		interval = d
+	}
+	jitter := 5 * time.Minute
+	if d, err := time.ParseDuration(cfg.CruiseJitter); err == nil && d > 0 {
+		jitter = d
+	}
+	return 2 * (interval + jitter)
+}
 
 // Store wraps SQLite (WAL mode) with single-writer serialization to prevent SQLITE_BUSY.
 type Store struct {
@@ -222,12 +239,11 @@ type BootstrapTokenRecord struct {
 
 // CreateBootstrapTokenInput configures creation of a one-time bootstrap token.
 type CreateBootstrapTokenInput struct {
-	Action         protocol.BootstrapAction
-	TargetNodeID   string
-	Tags           map[string]string
-	Config         protocol.BootstrapConfig
-	TTL            time.Duration
-	RevokeExisting bool
+	Action       protocol.BootstrapAction
+	TargetNodeID string
+	Tags         map[string]string
+	Config       protocol.BootstrapConfig
+	TTL          time.Duration
 }
 
 // CreateBootstrapToken stores a short-lived one-time install bootstrap token hash.
@@ -239,7 +255,7 @@ func (s *Store) CreateBootstrapToken(ctx context.Context, tags map[string]string
 	})
 }
 
-// CreateBootstrapTokenWithSpec stores a short-lived one-time bootstrap token for install, reenroll, or revoke.
+// CreateBootstrapTokenWithSpec stores a short-lived one-time bootstrap token for install or revoke.
 func (s *Store) CreateBootstrapTokenWithSpec(ctx context.Context, in CreateBootstrapTokenInput) (string, time.Time, error) {
 	if in.Action == "" {
 		in.Action = protocol.BootstrapActionInstall
@@ -275,7 +291,7 @@ func (s *Store) CreateBootstrapTokenWithSpec(ctx context.Context, in CreateBoots
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if in.Action == protocol.BootstrapActionReenroll || in.Action == protocol.BootstrapActionRevoke {
+	if in.Action == protocol.BootstrapActionRevoke {
 		if in.TargetNodeID == "" {
 			return "", time.Time{}, ErrNotFound
 		}
@@ -285,22 +301,6 @@ func (s *Store) CreateBootstrapTokenWithSpec(ctx context.Context, in CreateBoots
 				return "", time.Time{}, ErrNotFound
 			}
 			return "", time.Time{}, err
-		}
-		if in.Action == protocol.BootstrapActionReenroll && in.RevokeExisting {
-			if _, err := tx.ExecContext(ctx,
-				`UPDATE nodes SET status = ?, token_hash = '' WHERE node_id = ?`,
-				string(protocol.NodeStatusRevoked), in.TargetNodeID,
-			); err != nil {
-				return "", time.Time{}, err
-			}
-			if curStatus == string(protocol.NodeStatusActive) {
-				if err := insertOutboxTx(ctx, tx, "node.revoked", map[string]any{
-					"node_id":    in.TargetNodeID,
-					"revoked_at": now,
-				}, now); err != nil {
-					return "", time.Time{}, err
-				}
-			}
 		}
 	}
 
@@ -362,8 +362,8 @@ func (s *Store) InspectBootstrapToken(ctx context.Context, rawToken string, allo
 	return &rec, nil
 }
 
-// EnrollNode atomically redeems an install or reenroll bootstrap token, registers or reactivates a node,
-// and emits node.enrolled or node.reenrolled outbox event.
+// EnrollNode atomically redeems an install bootstrap token, either registering a new node
+// or performing an authenticated incremental merge onto an existing active node (reusing its node_id).
 func (s *Store) EnrollNode(ctx context.Context, req protocol.EnrollRequest) (string, string, error) {
 	now := time.Now().UTC()
 	tokHash := HashToken(req.BootstrapToken)
@@ -384,36 +384,23 @@ func (s *Store) EnrollNode(ctx context.Context, req protocol.EnrollRequest) (str
 	defer func() { _ = tx.Rollback() }()
 
 	var (
-		action       protocol.BootstrapAction
-		targetNodeID string
-		tagsStr      string
-		cfgStr       string
+		action  protocol.BootstrapAction
+		tagsStr string
+		cfgStr  string
 	)
 	err = tx.QueryRowContext(ctx,
-		`SELECT action, target_node_id, tags_json, config_json
+		`SELECT action, tags_json, config_json
 		 FROM bootstrap_tokens
 		 WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?`,
 		tokHash, now,
-	).Scan(&action, &targetNodeID, &tagsStr, &cfgStr)
+	).Scan(&action, &tagsStr, &cfgStr)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return "", "", ErrInvalidBootstrapTok
 		}
 		return "", "", err
 	}
-	if action != protocol.BootstrapActionInstall && action != protocol.BootstrapActionReenroll {
-		return "", "", ErrInvalidBootstrapTok
-	}
-
-	res, err := tx.ExecContext(ctx,
-		`UPDATE bootstrap_tokens SET used_at = ? WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?`,
-		now, tokHash, now,
-	)
-	if err != nil {
-		return "", "", err
-	}
-	affected, _ := res.RowsAffected()
-	if affected != 1 {
+	if action != protocol.BootstrapActionInstall {
 		return "", "", ErrInvalidBootstrapTok
 	}
 
@@ -431,29 +418,62 @@ func (s *Store) EnrollNode(ctx context.Context, req protocol.EnrollRequest) (str
 		mode = protocol.ModeCruise
 	}
 
-	if action == protocol.BootstrapActionReenroll {
-		var existingCfgStr string
-		if err := tx.QueryRowContext(ctx, `SELECT config_json FROM nodes WHERE node_id = ?`, targetNodeID).Scan(&existingCfgStr); err != nil {
+	incremental := req.ExistingNodeID != "" || req.ExistingNodeToken != ""
+	if incremental {
+		if req.ExistingNodeID == "" || req.ExistingNodeToken == "" {
+			return "", "", ErrInvalidNodeCreds
+		}
+		var (
+			existingStatus string
+			existingHash   string
+			existingCfgStr string
+		)
+		if err := tx.QueryRowContext(ctx,
+			`SELECT status, token_hash, config_json FROM nodes WHERE node_id = ?`,
+			req.ExistingNodeID,
+		).Scan(&existingStatus, &existingHash, &existingCfgStr); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
-				return "", "", ErrNotFound
+				return "", "", ErrInvalidNodeCreds
 			}
 			return "", "", err
 		}
+		if existingStatus == string(protocol.NodeStatusRevoked) || existingHash == "" {
+			return "", "", ErrNodeRevoked
+		}
+		providedHash := HashToken(req.ExistingNodeToken)
+		if subtle.ConstantTimeCompare([]byte(existingHash), []byte(providedHash)) != 1 {
+			return "", "", ErrInvalidNodeCreds
+		}
+
 		var existingCfg protocol.BootstrapConfig
 		if existingCfgStr != "" {
 			_ = json.Unmarshal([]byte(existingCfgStr), &existingCfg)
 		}
-		mergedCfg := protocol.MergeBootstrapConfig(existingCfg, tokenCfg)
+		mergedCfg, err := protocol.MergeBootstrapConfigIncremental(existingCfg, tokenCfg)
+		if err != nil {
+			return "", "", err
+		}
 		mergedCfgJSON, err := json.Marshal(mergedCfg)
 		if err != nil {
 			return "", "", err
+		}
+
+		res, err := tx.ExecContext(ctx,
+			`UPDATE bootstrap_tokens SET used_at = ? WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?`,
+			now, tokHash, now,
+		)
+		if err != nil {
+			return "", "", err
+		}
+		if affected, _ := res.RowsAffected(); affected != 1 {
+			return "", "", ErrInvalidBootstrapTok
 		}
 
 		updRes, err := tx.ExecContext(ctx,
 			`UPDATE nodes
 			 SET hostname = ?, token_hash = ?, status = ?, capabilities_json = ?, config_json = ?, current_mode = ?, agent_version = ?, last_seen_at = ?
 			 WHERE node_id = ?`,
-			req.Hostname, HashToken(nodeToken), string(protocol.NodeStatusActive), string(capsJSON), string(mergedCfgJSON), string(mode), req.Capabilities.AgentVersion, now, targetNodeID,
+			req.Hostname, HashToken(nodeToken), string(protocol.NodeStatusActive), string(capsJSON), string(mergedCfgJSON), string(mode), req.Capabilities.AgentVersion, now, req.ExistingNodeID,
 		)
 		if err != nil {
 			return "", "", err
@@ -462,9 +482,10 @@ func (s *Store) EnrollNode(ctx context.Context, req protocol.EnrollRequest) (str
 			return "", "", ErrNotFound
 		}
 		payload := map[string]any{
-			"node_id":       targetNodeID,
+			"node_id":       req.ExistingNodeID,
 			"hostname":      req.Hostname,
 			"agent_version": req.Capabilities.AgentVersion,
+			"incremental":   true,
 			"reenrolled_at": now,
 		}
 		if len(tags) > 0 {
@@ -476,7 +497,18 @@ func (s *Store) EnrollNode(ctx context.Context, req protocol.EnrollRequest) (str
 		if err := tx.Commit(); err != nil {
 			return "", "", err
 		}
-		return targetNodeID, nodeToken, nil
+		return req.ExistingNodeID, nodeToken, nil
+	}
+
+	res, err := tx.ExecContext(ctx,
+		`UPDATE bootstrap_tokens SET used_at = ? WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?`,
+		now, tokHash, now,
+	)
+	if err != nil {
+		return "", "", err
+	}
+	if affected, _ := res.RowsAffected(); affected != 1 {
+		return "", "", ErrInvalidBootstrapTok
 	}
 
 	tokenCfgJSON, err := json.Marshal(tokenCfg)

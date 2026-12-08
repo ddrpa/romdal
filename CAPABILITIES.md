@@ -176,9 +176,11 @@ Römdal 的任务与命令分为 4 个层次：
 
 | 命令形式 | 参数说明 | 执行操作 |
 | :--- | :--- | :--- |
-| `romdal-agent [flags]` | `--config`（默认 `/etc/romdal/agent.yaml`）<br>`--debug`（允许明文 `http://` 控制面，严禁用于生产） | 执行单次 Systemd Timer 脉冲（`RunOnce`）：`agent.lock` 非阻塞互斥锁 → `sys.verify_health` 启动门禁 → 恢复中断的分片任务 → 双模退避判断（`cruise` 未到点静默退出 / `burst_ttl` 超时降级）→ 上报能力并 `poll` → 7 天 `ExecutedJournal` 幂等重放或执行任务 → `ack` 回报 |
-| `romdal-agent enroll [flags]` | `--token`（必填，一次性引导令牌）<br>`--config`（默认 `/etc/romdal/agent.yaml`）<br>`--force`（覆盖已有 `credentials.json`）<br>`--debug` | 查询本地 `sys.capabilities` 并调用 `POST /agent/v1/enroll` 完成节点注册，将 `node_id`、`node_token`、`control_url` 写入 `<state_dir>/identity/credentials.json`（`0600`） |
-| `romdal-agent --self-check [flags]` | `--config`（默认 `/etc/romdal/agent.yaml`）<br>`--debug` | 预检配置加载与校验（若配置文件尚不存在则直接退出 0，供安装/自更新预检使用） |
+| `romdal-agent [flags]` | `--debug`（允许明文 `http://` 控制面，严禁用于生产） | 固定读取 `/etc/romdal/agent.yaml`，执行单次 Systemd Timer 脉冲（`RunOnce`）：`agent.lock` 非阻塞互斥锁 → `sys.verify_health` 启动门禁 → 恢复中断的分片任务 → 双模退避判断（`cruise` 未到点静默退出 / `burst_ttl` 超时降级）→ 上报能力并 `poll` → 7 天 `ExecutedJournal` 幂等重放或执行任务 → `ack` 回报 |
+| `romdal-agent enroll [flags]` | `--token`（必填，一次性引导令牌）<br>`--force`（忽略已有 `credentials.json`，强制全新注册）<br>`--debug` | 固定读取 `/etc/romdal/agent.yaml`，在 `agent.lock` 保护下查询本地 `sys.capabilities` 并调用 `POST /agent/v1/enroll`；若本地已有同 `control_url` 的 `credentials.json`（且未传 `--force`），自动携带原 `node_id` 与 `node_token` 完成增量注册并轮换凭证，将结果写入 `<state_dir>/identity/credentials.json`（`0600`） |
+| `romdal-agent apply-bootstrap [flags]` | `--incoming`（必填，引导 JSON 路径）<br>`--agent-config`、`--policies-dir`、`--credentials` | 由 `install.sh` 内部调用：无 `credentials.json` 时执行首次落盘；已有同 `control_url` 的 `credentials.json` 时执行增量合并（`enabled_actions` 并集、`policies` 新域名追加/同域名集合 Upsert/部分 SAN 重叠拒绝） |
+| `romdal-agent --allow-install-over <ver>` | `<ver>`（已安装版本 SemVer） | 比较已安装版本与当前二进制版本；若已安装版本更高则返回退出码 `1` 以防止降级覆盖 |
+| `romdal-agent --self-check [flags]` | `--debug` | 固定读取 `/etc/romdal/agent.yaml` 进行预检配置加载与校验（若配置文件尚不存在则直接退出 0，供安装/自更新预检使用） |
 | `romdal-agent --version` | 无 | 输出当前编译版本 `version.Version` |
 
 ### 5.2 `romdal-helper`（[agent/cmd/romdal-helper/main.go](../agent/cmd/romdal-helper/main.go)）
@@ -193,15 +195,14 @@ Römdal 的任务与命令分为 4 个层次：
 
 | 命令形式 | 主要参数 / 环境变量 | 执行操作 |
 | :--- | :--- | :--- |
-| `romdal-control [flags]` | `--config`（`control.yaml` 路径）<br>`--listen`（默认 `:8443`）<br>`--db`（默认 `/var/lib/romdal-control/romdal.db`）<br>`--admin-key`（或 `ROMDAL_ADMIN_API_KEY`，必填）<br>`--webhook-url`、`--webhook-secret`（或 `ROMDAL_WEBHOOK_SECRET`）<br>`--tls-cert`、`--tls-key`（需成对指定；均省略时以 HTTP 启动）<br>`--public-url`<br>`--allowed-signers` / `--allowed-signers-file`<br>`--ca-cert-file` | 打开 SQLite（WAL 模式），挂载 `/api/v1/*` 北向管理接口、`/agent/v1/*` 南向节点接口、`/bootstrap/v1/*` 引导端点及 `/healthz`；若配置了 `webhook_url` 则启动异步 Outbox Webhook 推送协程 |
+| `romdal-control [flags]` | `--config`（`control.yaml` 路径）<br>`--listen`（默认 `:8443`）<br>`--db`（默认 `/var/lib/romdal-control/romdal.db`）<br>`--admin-key`（或 `ROMDAL_ADMIN_API_KEY`，必填）<br>`--webhook-url`、`--webhook-secret`（或 `ROMDAL_WEBHOOK_SECRET`）<br>`--tls-cert`、`--tls-key`（需成对指定；均省略时以 HTTP 启动）<br>`--public-url`<br>`--allowed-signers` / `--allowed-signers-file`<br>`--ca-cert-file` | 打开 SQLite（WAL 模式），挂载 `/api/v1/*` 北向管理接口、`/agent/v1/*` 南向节点接口、`/bootstrap/v1/*` 引导端点及 `/healthz`；启动节点失联巡检协程（超时标记 `INACTIVE` 并触发 `node.inactive`）；若配置了 `webhook_url` 则启动异步 Outbox Webhook 推送协程 |
 | `romdal-control --version` | 无 | 输出当前编译版本 `version.Version` |
 
 ### 5.4 运维守卫、引导脚本与构建命令
 
 * **静态启动回滚守卫**（[deploy/scripts/romdal-boot-guard.sh](./deploy/scripts/romdal-boot-guard.sh)）：由 Systemd `ExecStartPre` 以 `root` 身份在 `romdal-agent` 启动前运行。当 `/var/lib/romdal-helper/pending_verify.json` 存在且 `boot_attempts >= 3` 时从 `/var/lib/romdal-helper/rollback/` 原子恢复旧版 `romdal-agent` 与 `romdal-helper`，否则递增 `boot_attempts` 并落盘。
 * **控制面 Bootstrap 引导端点**（[control/internal/bootstrap/handler.go](../control/internal/bootstrap/handler.go)）：
-  * `GET /bootstrap/v1/install.sh?token=<tok>`：目标机一键安装、初始化目录与策略、`--self-check`、`enroll` 并启用 `romdal-agent.timer`。
-  * `GET /bootstrap/v1/reenroll.sh?token=<tok>`：原地重注册（复用原 `node_id`，可同步覆盖 `policies.d/*.yaml`）。
+  * `GET /bootstrap/v1/install.sh?token=<tok>`：目标机一键安装或增量注册（首次安装初始化目录与策略，已接入主机自动增量合并 `agent.yaml` 与 `policies.d/*.yaml`、防二进制降级、失败自动回滚并复用原 `node_id` 轮换凭证）。
   * `GET /bootstrap/v1/revoke.sh?token=<tok>`：停止服务并彻底卸载二进制、配置、策略与 `romdal` 用户，随后回调 `POST /bootstrap/v1/revoke-ack` 触发 `node.uninstalled` 事件。
 * **Makefile 构建与发版命令**（[Makefile](../Makefile)）：
   * `make build`（等价于 `build-control` + `build-agent` + `build-helper`，强制 `CGO_ENABLED=0` 静态编译至 `bin/`）

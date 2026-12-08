@@ -124,7 +124,7 @@ func TestStoreLifecycleConcurrencyLeaseAndScrub(t *testing.T) {
 	}
 }
 
-func TestStoreBootstrapReenrollRevokeAndLatestRelease(t *testing.T) {
+func TestStoreBootstrapIncrementalInstallRevokeAndLatestRelease(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "romdal.db")
 	st, err := Open(dbPath)
 	if err != nil {
@@ -143,7 +143,7 @@ func TestStoreBootstrapReenrollRevokeAndLatestRelease(t *testing.T) {
 			Policies: map[string]any{
 				"site-a": map[string]any{
 					"cert": []map[string]any{
-						{"domains": []string{"site-a.example.com"}, "challenge_dir": "/var/www/a"},
+						{"domains": []string{"site-a.example.com"}, "cert_dir": "/etc/nginx/ssl/a"},
 					},
 				},
 			},
@@ -157,7 +157,7 @@ func TestStoreBootstrapReenrollRevokeAndLatestRelease(t *testing.T) {
 	if err != nil || rec.Config.CruiseInterval != "30m" || len(rec.Config.Policies) != 1 {
 		t.Fatalf("InspectBootstrapToken failed: rec=%+v err=%v", rec, err)
 	}
-	if _, err := st.InspectBootstrapToken(ctx, installTok, protocol.BootstrapActionReenroll); !errors.Is(err, ErrInvalidBootstrapTok) {
+	if _, err := st.InspectBootstrapToken(ctx, installTok, protocol.BootstrapActionRevoke); !errors.Is(err, ErrInvalidBootstrapTok) {
 		t.Fatalf("expected ErrInvalidBootstrapTok on mismatched action, got %v", err)
 	}
 
@@ -182,82 +182,153 @@ func TestStoreBootstrapReenrollRevokeAndLatestRelease(t *testing.T) {
 		t.Fatalf("expected ListNodes to include persisted config, got %+v err=%v", nodesList, err)
 	}
 
-	// 2. Reenroll token without config preserves existing nodes.config_json.
-	reenrollTok, _, err := st.CreateBootstrapTokenWithSpec(ctx, CreateBootstrapTokenInput{
-		Action:         protocol.BootstrapActionReenroll,
-		TargetNodeID:   nodeID,
-		TTL:            time.Minute,
-		RevokeExisting: true,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := st.AuthenticateNode(ctx, nodeID, oldNodeTok); !errors.Is(err, ErrNodeRevoked) {
-		t.Fatalf("expected old token to be revoked immediately, got %v", err)
-	}
-	reID, newNodeTok, err := st.EnrollNode(ctx, protocol.EnrollRequest{
-		BootstrapToken: reenrollTok,
-		Hostname:       "web-01",
-		Capabilities:   protocol.NodeCapabilities{AgentVersion: "0.2.0", CurrentMode: protocol.ModeCruise},
-	})
-	if err != nil {
-		t.Fatalf("reenroll failed: %v", err)
-	}
-	if reID != nodeID || newNodeTok == oldNodeTok {
-		t.Fatalf("expected same node_id %s and new token, got %s", nodeID, reID)
-	}
-	if _, err := st.AuthenticateNode(ctx, nodeID, newNodeTok); err != nil {
-		t.Fatalf("new token should authenticate: %v", err)
-	}
-	afterReenrollNode, err := st.GetNode(ctx, nodeID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if afterReenrollNode.Config.CruiseInterval != "30m" || len(afterReenrollNode.Config.Policies) != 1 {
-		t.Fatalf("expected empty reenroll config to preserve existing config, got %+v", afterReenrollNode.Config)
-	}
-
-	// 2b. Reenroll token with partial config + new policies replaces policies while preserving untouched fields.
-	reenrollTok2, _, err := st.CreateBootstrapTokenWithSpec(ctx, CreateBootstrapTokenInput{
-		Action:       protocol.BootstrapActionReenroll,
-		TargetNodeID: nodeID,
+	// 2. Incremental install (normal BootstrapActionInstall token + existing node credentials):
+	//    unions enabled_actions, merges policies, preserves cruise_interval, rotates node_token, keeps node_id.
+	incTok, _, err := st.CreateBootstrapTokenWithSpec(ctx, CreateBootstrapTokenInput{
+		Action: protocol.BootstrapActionInstall,
+		Tags:   map[string]string{"owner": "team-b"},
 		Config: protocol.BootstrapConfig{
-			CruiseInterval: "15m",
+			EnabledActions: []string{protocol.ActionCertChallengeMount, protocol.ActionCertDeploy, protocol.ActionCertChallengeCleanup},
 			Policies: map[string]any{
 				"site-b": map[string]any{
 					"cert": []map[string]any{
-						{"domains": []string{"site-b.example.com"}, "challenge_dir": "/var/www/b"},
+						{"domains": []string{"site-b.example.com"}, "challenge_dir": "/var/www/b", "cert_dir": "/etc/nginx/ssl/b"},
 					},
 				},
 			},
 		},
-		TTL:            time.Minute,
-		RevokeExisting: true,
+		TTL: time.Minute,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+
+	// Wrong existing token fails without consuming incTok.
 	if _, _, err := st.EnrollNode(ctx, protocol.EnrollRequest{
-		BootstrapToken: reenrollTok2,
-		Hostname:       "web-01",
-		Capabilities:   protocol.NodeCapabilities{AgentVersion: "0.2.0", CurrentMode: protocol.ModeCruise},
-	}); err != nil {
-		t.Fatalf("second reenroll failed: %v", err)
+		BootstrapToken:    incTok,
+		Hostname:          "web-01",
+		ExistingNodeID:    nodeID,
+		ExistingNodeToken: "wrong-token",
+	}); !errors.Is(err, ErrInvalidNodeCreds) {
+		t.Fatalf("expected ErrInvalidNodeCreds for wrong existing token, got %v", err)
+	}
+
+	incID, newNodeTok, err := st.EnrollNode(ctx, protocol.EnrollRequest{
+		BootstrapToken:    incTok,
+		Hostname:          "web-01",
+		ExistingNodeID:    nodeID,
+		ExistingNodeToken: oldNodeTok,
+		Capabilities:      protocol.NodeCapabilities{AgentVersion: "0.2.0", CurrentMode: protocol.ModeCruise},
+	})
+	if err != nil {
+		t.Fatalf("incremental enroll failed: %v", err)
+	}
+	if incID != nodeID || newNodeTok == oldNodeTok {
+		t.Fatalf("expected same node_id %s and rotated token, got %s", nodeID, incID)
+	}
+	if _, err := st.AuthenticateNode(ctx, nodeID, oldNodeTok); err == nil {
+		t.Fatal("expected old node token to be invalidated after rotation")
+	}
+	if _, err := st.AuthenticateNode(ctx, nodeID, newNodeTok); err != nil {
+		t.Fatalf("new token should authenticate: %v", err)
 	}
 	updatedNode, err := st.GetNode(ctx, nodeID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if updatedNode.Config.CruiseInterval != "15m" ||
-		len(updatedNode.Config.EnabledActions) != 1 || updatedNode.Config.EnabledActions[0] != protocol.ActionCertDeploy ||
-		updatedNode.Config.Policies["site-b"] == nil || updatedNode.Config.Policies["site-a"] != nil {
-		t.Fatalf("unexpected merged node config after reenroll: %+v", updatedNode.Config)
+	if updatedNode.Config.CruiseInterval != "30m" ||
+		len(updatedNode.Config.EnabledActions) != 3 ||
+		updatedNode.Config.Policies["site-a"] == nil ||
+		updatedNode.Config.Policies["site-b"] == nil {
+		t.Fatalf("unexpected merged node config after incremental install: %+v", updatedNode.Config)
 	}
 
-	// 3. RevokeNodeWithToken issues a revoke token that cannot be used for EnrollNode.
+	// Verify node.reenrolled outbox event has incremental: true.
+	evts, err := st.FetchPendingOutbox(ctx, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundIncrementalEvt := false
+	for _, ev := range evts {
+		if ev.EventType == "node.reenrolled" && strings.Contains(ev.PayloadJSON, `"incremental":true`) {
+			foundIncrementalEvt = true
+			break
+		}
+	}
+	if !foundIncrementalEvt {
+		t.Fatalf("expected node.reenrolled outbox event with incremental:true, got %+v", evts)
+	}
+
+	// 2b. Same domain-set Upsert succeeds.
+	upsertTok, _, err := st.CreateBootstrapTokenWithSpec(ctx, CreateBootstrapTokenInput{
+		Action: protocol.BootstrapActionInstall,
+		Config: protocol.BootstrapConfig{
+			Policies: map[string]any{
+				"site-a-newname": map[string]any{
+					"cert": []map[string]any{
+						{"domains": []string{"SITE-A.EXAMPLE.COM."}, "cert_dir": "/etc/nginx/ssl/a-v2"},
+					},
+				},
+			},
+		},
+		TTL: time.Minute,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, tokAfterUpsert, err := st.EnrollNode(ctx, protocol.EnrollRequest{
+		BootstrapToken:    upsertTok,
+		Hostname:          "web-01",
+		ExistingNodeID:    nodeID,
+		ExistingNodeToken: newNodeTok,
+		Capabilities:      protocol.NodeCapabilities{AgentVersion: "0.2.0", CurrentMode: protocol.ModeCruise},
+	})
+	if err != nil {
+		t.Fatalf("upsert incremental enroll failed: %v", err)
+	}
+
+	// 2c. Partial SAN overlap fails with ErrPolicyConflict and does NOT consume the bootstrap token.
+	conflictTok, _, err := st.CreateBootstrapTokenWithSpec(ctx, CreateBootstrapTokenInput{
+		Action: protocol.BootstrapActionInstall,
+		Config: protocol.BootstrapConfig{
+			Policies: map[string]any{
+				"conflict": map[string]any{
+					"cert": []map[string]any{
+						{"domains": []string{"site-a.example.com", "extra.example.com"}, "cert_dir": "/tmp/x"},
+					},
+				},
+			},
+		},
+		TTL: time.Minute,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.EnrollNode(ctx, protocol.EnrollRequest{
+		BootstrapToken:    conflictTok,
+		Hostname:          "web-01",
+		ExistingNodeID:    nodeID,
+		ExistingNodeToken: tokAfterUpsert,
+	}); !errors.Is(err, protocol.ErrPolicyConflict) {
+		t.Fatalf("expected ErrPolicyConflict, got %v", err)
+	}
+	if _, err := st.InspectBootstrapToken(ctx, conflictTok, protocol.BootstrapActionInstall); err != nil {
+		t.Fatalf("expected failed conflict enroll not to consume bootstrap_token, got %v", err)
+	}
+
+	// 3. RevokeNodeWithToken issues a revoke token that cannot be used for EnrollNode,
+	//    and incremental enroll against a revoked node returns ErrNodeRevoked.
 	revTok, _, err := st.RevokeNodeWithToken(ctx, nodeID, time.Minute)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if _, _, err := st.EnrollNode(ctx, protocol.EnrollRequest{
+		BootstrapToken:    conflictTok,
+		Hostname:          "web-01",
+		ExistingNodeID:    nodeID,
+		ExistingNodeToken: tokAfterUpsert,
+	}); !errors.Is(err, ErrNodeRevoked) {
+		t.Fatalf("expected ErrNodeRevoked for revoked node incremental enroll, got %v", err)
 	}
 	if _, _, err := st.EnrollNode(ctx, protocol.EnrollRequest{BootstrapToken: revTok, Hostname: "web-01"}); !errors.Is(err, ErrInvalidBootstrapTok) {
 		t.Fatalf("expected revoke token to be rejected by EnrollNode, got %v", err)

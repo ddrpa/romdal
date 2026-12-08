@@ -15,13 +15,15 @@ import (
 )
 
 type mockControlAPI struct {
-	polls  int32
-	acks   []protocol.AckRequest
-	task   *protocol.TaskEnvelope
-	ackErr error
+	polls      int32
+	acks       []protocol.AckRequest
+	enrollReqs []protocol.EnrollRequest
+	task       *protocol.TaskEnvelope
+	ackErr     error
 }
 
-func (m *mockControlAPI) Enroll(_ context.Context, _ protocol.EnrollRequest) (*protocol.EnrollResponse, error) {
+func (m *mockControlAPI) Enroll(_ context.Context, req protocol.EnrollRequest) (*protocol.EnrollResponse, error) {
+	m.enrollReqs = append(m.enrollReqs, req)
 	return &protocol.EnrollResponse{NodeID: "node-1", NodeToken: "tok-1"}, nil
 }
 
@@ -323,5 +325,58 @@ func TestEngineActionLevelAllowlistAndSysDefault(t *testing.T) {
 	}
 	if len(apiEmpty.acks) != 1 || apiEmpty.acks[0].Status != protocol.AckSucceeded {
 		t.Fatalf("expected sys.mode to succeed with empty EnabledActions, got %+v", apiEmpty.acks)
+	}
+}
+
+func TestEngineIncrementalEnrollCredentials(t *testing.T) {
+	stateDir := t.TempDir()
+	cfg := Config{
+		ControlURL: "https://control.local",
+		StateDir:   stateDir,
+	}
+	cfg.ApplyDefaults()
+
+	api := &mockControlAPI{}
+	eng, err := NewEngine(cfg, api, &mockBridge{}, logging.NewWithWriter("test-agent", io.Discard))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Fresh enroll has empty ExistingNodeID / ExistingNodeToken.
+	if _, err := eng.Enroll(context.Background(), "tok-fresh", false); err != nil {
+		t.Fatal(err)
+	}
+	if len(api.enrollReqs) != 1 || api.enrollReqs[0].ExistingNodeID != "" || api.enrollReqs[0].ExistingNodeToken != "" {
+		t.Fatalf("expected fresh enroll without existing creds, got %+v", api.enrollReqs)
+	}
+
+	// 2. Subsequent enroll without --force sends existing node_id and node_token.
+	if _, err := eng.Enroll(context.Background(), "tok-inc", false); err != nil {
+		t.Fatal(err)
+	}
+	if len(api.enrollReqs) != 2 || api.enrollReqs[1].ExistingNodeID != "node-1" || api.enrollReqs[1].ExistingNodeToken != "tok-1" {
+		t.Fatalf("expected incremental enroll with existing creds, got %+v", api.enrollReqs[1])
+	}
+
+	// 3. --force omits existing creds (fresh enroll).
+	if _, err := eng.Enroll(context.Background(), "tok-force", true); err != nil {
+		t.Fatal(err)
+	}
+	if len(api.enrollReqs) != 3 || api.enrollReqs[2].ExistingNodeID != "" || api.enrollReqs[2].ExistingNodeToken != "" {
+		t.Fatalf("expected force enroll to omit existing creds, got %+v", api.enrollReqs[2])
+	}
+
+	// 4. Mismatched control_url in existing credentials is rejected when force=false.
+	otherCfg := Config{
+		ControlURL: "https://other.control.local",
+		StateDir:   stateDir,
+	}
+	otherCfg.ApplyDefaults()
+	engOther, err := NewEngine(otherCfg, api, &mockBridge{}, logging.NewWithWriter("test-agent", io.Discard))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engOther.Enroll(context.Background(), "tok-mismatch", false); err == nil {
+		t.Fatal("expected mismatched control_url in existing credentials to fail")
 	}
 }

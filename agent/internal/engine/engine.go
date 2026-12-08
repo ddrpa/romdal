@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -110,19 +111,44 @@ func (e *Engine) FetchRelease(ctx context.Context, ver, stagingDir string) (stri
 	return bundleFile, manifestFile, sigFile, nil
 }
 
-// Enroll performs zero-trust bootstrap registration and writes identity/credentials.json (0600).
+// Enroll performs zero-trust bootstrap registration (fresh or incremental) and writes identity/credentials.json (0600).
+// It acquires a blocking flock on agent.lock so any in-flight RunOnce timer pulse completes before credentials rotate.
 func (e *Engine) Enroll(ctx context.Context, bootstrapToken string, force bool) (*Credentials, error) {
-	if !force {
-		if _, err := LoadCredentials(e.cfg.StateDir); err == nil {
-			return nil, fmt.Errorf("node already enrolled (use --force to re-enroll)")
-		}
+	if err := os.MkdirAll(e.cfg.StateDir, 0700); err != nil {
+		return nil, err
 	}
-	caps := e.queryCapabilities(ctx, protocol.ModeCruise)
-	resp, err := e.api.Enroll(ctx, protocol.EnrollRequest{
+	lockPath := filepath.Join(e.cfg.StateDir, "agent.lock")
+	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, fmt.Errorf("open lock file: %w", err)
+	}
+	defer lockFile.Close()
+	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX); err != nil {
+		return nil, fmt.Errorf("flock %s: %w", lockPath, err)
+	}
+	defer func() { _ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN) }()
+
+	req := protocol.EnrollRequest{
 		BootstrapToken: bootstrapToken,
 		Hostname:       e.hostname,
-		Capabilities:   caps,
-	})
+	}
+
+	if !force {
+		existing, loadErr := LoadCredentials(e.cfg.StateDir)
+		if loadErr == nil {
+			existingURL := strings.TrimRight(strings.TrimSpace(existing.ControlURL), "/")
+			if existingURL != "" && existingURL != e.cfg.ControlURL {
+				return nil, fmt.Errorf("existing credentials belong to different control_url %q (current %q)", existingURL, e.cfg.ControlURL)
+			}
+			req.ExistingNodeID = existing.NodeID
+			req.ExistingNodeToken = existing.NodeToken
+		} else if !os.IsNotExist(loadErr) {
+			return nil, fmt.Errorf("load existing credentials: %w", loadErr)
+		}
+	}
+
+	req.Capabilities = e.queryCapabilities(ctx, protocol.ModeCruise)
+	resp, err := e.api.Enroll(ctx, req)
 	if err != nil {
 		return nil, err
 	}

@@ -15,8 +15,6 @@ import (
 	"strings"
 	"time"
 
-	"gopkg.in/yaml.v3"
-
 	"romdal/control/internal/store"
 	"romdal/pkg/protocol"
 )
@@ -31,7 +29,7 @@ type Options struct {
 	CACertPEM      string
 }
 
-// Handler serves /bootstrap/v1/* endpoints for curl|sudo bash install, re-enroll, and revoke.
+// Handler serves /bootstrap/v1/* endpoints for curl|sudo bash install and revoke.
 type Handler struct {
 	store *store.Store
 	opts  Options
@@ -45,7 +43,6 @@ func NewHandler(st *store.Store, opts Options) *Handler {
 // RegisterRoutes mounts all /bootstrap/v1/* endpoints on mux.
 func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /bootstrap/v1/install.sh", h.handleInstallScript)
-	mux.HandleFunc("GET /bootstrap/v1/reenroll.sh", h.handleReenrollScript)
 	mux.HandleFunc("GET /bootstrap/v1/revoke.sh", h.handleRevokeScript)
 	mux.HandleFunc("GET /bootstrap/v1/bundle", h.handleBundle)
 	mux.HandleFunc("POST /bootstrap/v1/revoke-ack", h.handleRevokeAck)
@@ -72,11 +69,7 @@ func ValidateOptions(opts Options) error {
 	return nil
 }
 
-type bootstrapPolicyDoc struct {
-	Cert []map[string]any `yaml:"cert"`
-}
-
-// ValidateConfig checks per-node BootstrapConfig fields (used for re-enroll optional overrides).
+// ValidateConfig checks per-node BootstrapConfig fields.
 func ValidateConfig(cfg protocol.BootstrapConfig) error {
 	if _, err := protocol.NormalizeEnabledActions(cfg.EnabledActions); err != nil {
 		return fmt.Errorf("invalid enabled_actions: %w", err)
@@ -112,25 +105,15 @@ func ValidateConfig(cfg protocol.BootstrapConfig) error {
 		if !policyNamePattern.MatchString(name) {
 			return fmt.Errorf("invalid policy name %q", name)
 		}
-		rendered, err := renderPolicyYAML(val)
+		if val == nil {
+			return fmt.Errorf("policy %q must not be empty", name)
+		}
+		doc, err := protocol.ParsePolicyDoc(val)
 		if err != nil {
 			return fmt.Errorf("invalid policy %q: %w", name, err)
 		}
-		if strings.TrimSpace(rendered) == "" {
-			return fmt.Errorf("policy %q must not be empty", name)
-		}
-		var doc bootstrapPolicyDoc
-		if err := yaml.Unmarshal([]byte(rendered), &doc); err != nil {
-			return fmt.Errorf("invalid policy %q cert schema (cert must be a list of domain policies): %w", name, err)
-		}
-		for idx, entry := range doc.Cert {
-			if entry == nil {
-				return fmt.Errorf("policy %q cert[%d] must not be null", name, idx)
-			}
-			domains, err := extractPolicyDomains(entry["domains"])
-			if err != nil {
-				return fmt.Errorf("policy %q cert[%d]: %w", name, idx, err)
-			}
+		for _, entry := range doc.Cert {
+			domains := entry["domains"].([]string)
 			for _, d := range domains {
 				if prevPolicy, exists := seenCertDomains[d]; exists {
 					return fmt.Errorf("duplicate cert domain %q in policy %q (already defined in %q)", d, name, prevPolicy)
@@ -142,46 +125,7 @@ func ValidateConfig(cfg protocol.BootstrapConfig) error {
 	return nil
 }
 
-func extractPolicyDomains(raw any) ([]string, error) {
-	if raw == nil {
-		return nil, fmt.Errorf("missing required domains list")
-	}
-	var items []string
-	switch v := raw.(type) {
-	case []string:
-		items = v
-	case []any:
-		items = make([]string, len(v))
-		for i, elem := range v {
-			s, ok := elem.(string)
-			if !ok {
-				return nil, fmt.Errorf("domains[%d] must be a string, got %T", i, elem)
-			}
-			items[i] = s
-		}
-	default:
-		return nil, fmt.Errorf("domains must be a list of strings, got %T", raw)
-	}
-	if len(items) == 0 {
-		return nil, fmt.Errorf("domains list must not be empty")
-	}
-	seen := make(map[string]struct{}, len(items))
-	norm := make([]string, 0, len(items))
-	for i, item := range items {
-		d, err := protocol.ValidateDomain(item)
-		if err != nil {
-			return nil, fmt.Errorf("domains[%d]: %w", i, err)
-		}
-		if _, dup := seen[d]; dup {
-			return nil, fmt.Errorf("duplicate domain %q in domains list", d)
-		}
-		seen[d] = struct{}{}
-		norm = append(norm, d)
-	}
-	return norm, nil
-}
-
-// ValidateInstallConfig enforces required per-node fields for initial install bootstrap tokens.
+// ValidateInstallConfig enforces required per-node fields for install bootstrap tokens.
 func ValidateInstallConfig(cfg protocol.BootstrapConfig) error {
 	if err := ValidateConfig(cfg); err != nil {
 		return err
@@ -299,35 +243,6 @@ func (h *Handler) handleInstallScript(w http.ResponseWriter, r *http.Request) {
 	_, _ = io.WriteString(w, script)
 }
 
-func (h *Handler) handleReenrollScript(w http.ResponseWriter, r *http.Request) {
-	setNoStoreHeaders(w)
-	tok := extractToken(r)
-	rec, err := h.store.InspectBootstrapToken(r.Context(), tok, protocol.BootstrapActionReenroll)
-	if err != nil {
-		writeBootstrapError(w, err)
-		return
-	}
-	node, err := h.store.GetNode(r.Context(), rec.TargetNodeID)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			http.Error(w, "target node not found", http.StatusNotFound)
-			return
-		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	baseURL := ResolveBaseURL(h.opts.PublicURL, r)
-	effectiveCfg := protocol.MergeBootstrapConfig(node.Config, rec.Config)
-	script, err := renderReenrollScript(tok, rec.TargetNodeID, baseURL, h.opts, effectiveCfg, rec.Config)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", "text/x-shellscript; charset=utf-8")
-	w.WriteHeader(http.StatusOK)
-	_, _ = io.WriteString(w, script)
-}
-
 func (h *Handler) handleRevokeScript(w http.ResponseWriter, r *http.Request) {
 	setNoStoreHeaders(w)
 	tok := extractToken(r)
@@ -346,7 +261,7 @@ func (h *Handler) handleRevokeScript(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) handleBundle(w http.ResponseWriter, r *http.Request) {
 	setNoStoreHeaders(w)
 	tok := extractToken(r)
-	rec, err := h.store.InspectBootstrapToken(r.Context(), tok, protocol.BootstrapActionInstall, protocol.BootstrapActionReenroll)
+	rec, err := h.store.InspectBootstrapToken(r.Context(), tok, protocol.BootstrapActionInstall)
 	if err != nil {
 		writeBootstrapError(w, err)
 		return
@@ -412,22 +327,4 @@ func writeBootstrapError(w http.ResponseWriter, err error) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
-}
-
-func renderPolicyYAML(val any) (string, error) {
-	if s, ok := val.(string); ok {
-		var parsed any
-		if err := yaml.Unmarshal([]byte(s), &parsed); err != nil {
-			return "", err
-		}
-		if !strings.HasSuffix(s, "\n") {
-			s += "\n"
-		}
-		return s, nil
-	}
-	b, err := yaml.Marshal(val)
-	if err != nil {
-		return "", err
-	}
-	return string(b), nil
 }

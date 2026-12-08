@@ -3,7 +3,7 @@
 本目录提供两套自洽的配置示例，分别对应**最小可运行部署**与**全量字段参考**。
 
 > [!NOTE]
-> 在生产环境中，受控节点上的 `/etc/romdal/agent.yaml` 与 `/etc/romdal-helper/policies.d/*.yaml` 通常由 `romdal-control` 的一键安装/重注册接口（`install.sh` / `reenroll.sh`）自动生成并落盘；这里的 `agent.yaml` 与 `site-example.yaml` 主要用于查阅字段含义、默认值及手工联调。
+> 在生产环境中，受控节点上的 `/etc/romdal/agent.yaml` 与 `/etc/romdal-helper/policies.d/*.yaml` 通常由 `romdal-control` 的统一引导安装接口（`install.sh`，自动支持首次安装与增量注册）自动生成并落盘；这里的 `agent.yaml` 与 `site-example.yaml` 主要用于查阅字段含义、默认值及手工联调。
 
 ---
 

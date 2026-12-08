@@ -227,11 +227,23 @@ func TestBootstrapScriptsAndBundle(t *testing.T) {
 	if !strings.Contains(installScript, "<<'__ROMDAL_EOF_") || !strings.Contains(installScript, "main \"$@\"") {
 		t.Fatal("expected single-quoted heredoc and main wrapper in install.sh")
 	}
-	if !strings.Contains(installScript, "control_url: https://control.example.com:8443") {
-		t.Fatal("expected global public_url rendered as control_url in install.sh")
+	for _, want := range []string{
+		"cleanup_and_rollback",
+		"--allow-install-over",
+		"apply-bootstrap",
+		"incoming.json",
+		"/usr/local/bin/romdal-agent --self-check\n",
+		"/usr/local/bin/romdal-agent enroll --token ",
+		"mv -f \"/usr/local/bin/.romdal-agent.new.$$\" /usr/local/bin/romdal-agent",
+		`"control_url": "https://control.example.com:8443"`,
+		"ops@romdal ssh-ed25519 AAAA # $(id)",
+	} {
+		if !strings.Contains(installScript, want) {
+			t.Fatalf("expected %q in install.sh", want)
+		}
 	}
-	if !strings.Contains(installScript, "ops@romdal ssh-ed25519 AAAA # $(id)") {
-		t.Fatal("expected global allowed_signers in install.sh")
+	if strings.Contains(installScript, "--config /etc/romdal/agent.yaml") {
+		t.Fatal("expected install.sh not to pass --config /etc/romdal/agent.yaml to romdal-agent")
 	}
 
 	// 2. Fetch bundle and verify SHA-256 matches embedded BUNDLE_SHA256 in install.sh.
@@ -248,84 +260,20 @@ func TestBootstrapScriptsAndBundle(t *testing.T) {
 		t.Fatalf("expected install.sh to contain bundle sha256 %s", hexSum)
 	}
 
-	// 3. Enroll node, then verify reenroll.sh (without policies keeps existing; with policies clears & replaces).
+	// 3. Verify /bootstrap/v1/reenroll.sh is removed (404), and enroll + revoke.sh work.
+	reReq := httptest.NewRequest(http.MethodGet, "/bootstrap/v1/reenroll.sh?token="+installTok, nil)
+	reRec := httptest.NewRecorder()
+	mux.ServeHTTP(reRec, reReq)
+	if reRec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for removed reenroll.sh, got %d", reRec.Code)
+	}
+
 	nodeID, _, err := st.EnrollNode(ctx, protocol.EnrollRequest{
 		BootstrapToken: installTok,
 		Hostname:       "web-01",
 	})
 	if err != nil {
 		t.Fatal(err)
-	}
-
-	reTok, _, err := st.CreateBootstrapTokenWithSpec(ctx, store.CreateBootstrapTokenInput{
-		Action:         protocol.BootstrapActionReenroll,
-		TargetNodeID:   nodeID,
-		TTL:            time.Minute,
-		RevokeExisting: true,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	reReq := httptest.NewRequest(http.MethodGet, "/bootstrap/v1/reenroll.sh?token="+reTok, nil)
-	reRec := httptest.NewRecorder()
-	mux.ServeHTTP(reRec, reReq)
-	if reRec.Code != http.StatusOK {
-		t.Fatalf("reenroll.sh failed: %d %s", reRec.Code, reRec.Body.String())
-	}
-	reScript := reRec.Body.String()
-	assertBashSyntax(t, reScript)
-	if !strings.Contains(reScript, "TARGET_NODE_ID='"+nodeID+"'") {
-		t.Fatal("expected TARGET_NODE_ID guard in reenroll.sh")
-	}
-	if strings.Contains(reScript, "rm -f /etc/romdal-helper/policies.d/*.yaml") {
-		t.Fatal("expected reenroll.sh without policies NOT to clear policies.d")
-	}
-
-	// Reenroll with new policies + cruise_interval -> clears old policies.d, writes new policy, preserves enabled_actions.
-	reTok2, _, err := st.CreateBootstrapTokenWithSpec(ctx, store.CreateBootstrapTokenInput{
-		Action:       protocol.BootstrapActionReenroll,
-		TargetNodeID: nodeID,
-		Config: protocol.BootstrapConfig{
-			CruiseInterval: "15m",
-			Policies: map[string]any{
-				"site-b": map[string]any{
-					"cert": []map[string]any{
-						{"domains": []string{"site-b.example.com"}, "challenge_dir": "/var/www/b"},
-					},
-				},
-			},
-		},
-		TTL:            time.Minute,
-		RevokeExisting: true,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	reReq2 := httptest.NewRequest(http.MethodGet, "/bootstrap/v1/reenroll.sh?token="+reTok2, nil)
-	reRec2 := httptest.NewRecorder()
-	mux.ServeHTTP(reRec2, reReq2)
-	if reRec2.Code != http.StatusOK {
-		t.Fatalf("reenroll.sh (with policies) failed: %d %s", reRec2.Code, reRec2.Body.String())
-	}
-	reScript2 := reRec2.Body.String()
-	assertBashSyntax(t, reScript2)
-	if !strings.Contains(reScript2, "rm -f /etc/romdal-helper/policies.d/*.yaml /etc/romdal-helper/policies.d/*.yml") {
-		t.Fatal("expected reenroll.sh with policies to clear old policies.d/*.yaml")
-	}
-	if !strings.Contains(reScript2, "/etc/romdal-helper/policies.d/site-b.yaml") {
-		t.Fatal("expected reenroll.sh to write new site-b.yaml")
-	}
-	if !strings.Contains(reScript2, "cruise_interval: 15m") || !strings.Contains(reScript2, "- cert.deploy") {
-		t.Fatal("expected reenroll.sh agent.yaml to merge cruise_interval while preserving enabled_actions")
-	}
-
-	// Verify empty enabled_actions renders fail-closed enabled_actions: [] (no implicit cert).
-	emptyYAML, err := renderAgentYAML("https://control.example.com", false, protocol.BootstrapConfig{})
-	if err != nil {
-		t.Fatalf("renderAgentYAML empty failed: %v", err)
-	}
-	if !strings.Contains(emptyYAML, "enabled_actions: []") {
-		t.Fatalf("expected fail-closed enabled_actions: [] in rendered YAML, got:\n%s", emptyYAML)
 	}
 
 	revTok, _, err := st.RevokeNodeWithToken(ctx, nodeID, time.Minute)
