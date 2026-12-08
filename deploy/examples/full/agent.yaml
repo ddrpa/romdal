@@ -30,8 +30,8 @@ use_sudo: true
 cruise_interval: 1h
 cruise_jitter: 5m
 
-# 爆发模式最长持续时间，超时后自动降级回巡航模式（默认值 6h）
-burst_ttl: 6h
+# 爆发模式最长持续时间，超时后自动降级回巡航模式（默认值 1h）
+burst_ttl: 1h
 
 # 单任务最大重试次数（默认值 5）
 max_task_retries: 5

@@ -209,7 +209,7 @@ func TestDeployExampleAgentConfigs(t *testing.T) {
 				t.Fatalf("unexpected %s EnabledActions: %v, want %v", tc.name, cfg.EnabledActions, want)
 			}
 			if cfg.StateDir != "/var/lib/romdal" || cfg.CruiseInterval != time.Hour ||
-				cfg.BurstTTL != 6*time.Hour || cfg.MaxTaskRetries != 5 ||
+				cfg.BurstTTL != time.Hour || cfg.MaxTaskRetries != 5 ||
 				cfg.TaskTimeout != 2*time.Minute || cfg.HTTPTimeout != 30*time.Second {
 				t.Fatalf("unexpected defaults/values: %+v", cfg)
 			}

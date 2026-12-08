@@ -196,6 +196,9 @@ func TestApplyBootstrapConfigFreshAndIncremental(t *testing.T) {
 	if !strings.Contains(emptyYAML, "enabled_actions: []") {
 		t.Fatalf("expected fail-closed enabled_actions: [], got:\n%s", emptyYAML)
 	}
+	if !strings.Contains(emptyYAML, "burst_ttl: 1h") {
+		t.Fatalf("expected default burst_ttl: 1h, got:\n%s", emptyYAML)
+	}
 }
 
 func TestAllowInstallOver(t *testing.T) {

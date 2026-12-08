@@ -88,7 +88,7 @@ func TestEngineCruiseBurstJournalChunkAndCircuitBreaker(t *testing.T) {
 		EnabledActions: []string{"work.run", "work.fail"},
 		CruiseInterval: time.Hour,
 		CruiseJitter:   time.Millisecond,
-		BurstTTL:       6 * time.Hour,
+		BurstTTL:       time.Hour,
 		MaxTaskRetries: 5,
 		TaskTimeout:    5 * time.Second,
 	}
@@ -180,7 +180,7 @@ func TestEngineAckFailureStaysBurstAndReplays(t *testing.T) {
 		EnabledActions: []string{"work.run", "work.fail"},
 		CruiseInterval: time.Hour,
 		CruiseJitter:   time.Millisecond,
-		BurstTTL:       6 * time.Hour,
+		BurstTTL:       time.Hour,
 		MaxTaskRetries: 2,
 		TaskTimeout:    5 * time.Second,
 	}
@@ -263,7 +263,7 @@ func TestEngineActionLevelAllowlistAndSysDefault(t *testing.T) {
 		EnabledActions: []string{"work.run"}, // chunk.fail is intentionally omitted
 		CruiseInterval: time.Hour,
 		CruiseJitter:   time.Millisecond,
-		BurstTTL:       6 * time.Hour,
+		BurstTTL:       time.Hour,
 		MaxTaskRetries: 5,
 		TaskTimeout:    5 * time.Second,
 	}
@@ -302,7 +302,7 @@ func TestEngineActionLevelAllowlistAndSysDefault(t *testing.T) {
 		StateDir:       t.TempDir(),
 		CruiseInterval: time.Hour,
 		CruiseJitter:   time.Millisecond,
-		BurstTTL:       6 * time.Hour,
+		BurstTTL:       time.Hour,
 		MaxTaskRetries: 3,
 		TaskTimeout:    5 * time.Second,
 	}

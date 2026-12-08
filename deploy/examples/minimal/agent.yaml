@@ -6,7 +6,7 @@
 #   use_sudo: true
 #   cruise_interval: 1h
 #   cruise_jitter: 5m
-#   burst_ttl: 6h
+#   burst_ttl: 1h
 #   max_task_retries: 5
 #   task_timeout: 2m
 #   http_timeout: 30s

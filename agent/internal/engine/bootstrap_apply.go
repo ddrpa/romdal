@@ -243,7 +243,7 @@ func RenderAgentYAML(controlURL string, hasCA bool, cfg protocol.BootstrapConfig
 	}
 	cruiseInterval := nonEmptyString(cfg.CruiseInterval, "1h")
 	cruiseJitter := nonEmptyString(cfg.CruiseJitter, "5m")
-	burstTTL := nonEmptyString(cfg.BurstTTL, "6h")
+	burstTTL := nonEmptyString(cfg.BurstTTL, "1h")
 	maxRetries := cfg.MaxTaskRetries
 	if maxRetries <= 0 {
 		maxRetries = 5

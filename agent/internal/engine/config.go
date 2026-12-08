@@ -83,7 +83,7 @@ func (c *Config) ApplyDefaults() {
 		c.CruiseJitter = 5 * time.Minute
 	}
 	if c.BurstTTL <= 0 {
-		c.BurstTTL = 6 * time.Hour
+		c.BurstTTL = time.Hour
 	}
 	if c.MaxTaskRetries <= 0 {
 		c.MaxTaskRetries = 5
