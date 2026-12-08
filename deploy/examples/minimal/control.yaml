@@ -15,6 +15,3 @@ admin_api_key: "replace-with-strong-random-api-key"
 
 # 建议配置：对外可达的 HTTPS 根地址（用于生成一键安装脚本链接并写入节点 agent.yaml 的 control_url）
 public_url: "https://control.example.com"
-
-# 用于一键安装脚本下发 romdal-agent / romdal-helper 二进制的兜底目录（releases 表为空时生效）
-install_artifacts_dir: "/var/lib/romdal-control/artifacts"

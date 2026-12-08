@@ -28,7 +28,7 @@ func decodeStrictControlYAML(t *testing.T, relPath string) controlConfig {
 
 func TestDeployExampleControlConfigs(t *testing.T) {
 	minCfg := decodeStrictControlYAML(t, "../../../deploy/examples/minimal/control.yaml")
-	if minCfg.ListenAddr == "" || minCfg.AdminAPIKey == "" || minCfg.PublicURL == "" || minCfg.InstallArtifactsDir == "" {
+	if minCfg.ListenAddr == "" || minCfg.AdminAPIKey == "" || minCfg.PublicURL == "" {
 		t.Fatalf("minimal control.yaml missing required/core fields: %+v", minCfg)
 	}
 	if minCfg.TLSCertFile != "" || minCfg.TLSKeyFile != "" {
@@ -42,7 +42,6 @@ func TestDeployExampleControlConfigs(t *testing.T) {
 	}
 	if err := bootstrap.ValidateOptions(bootstrap.Options{
 		PublicURL:      minCfg.PublicURL,
-		ArtifactsDir:   minCfg.InstallArtifactsDir,
 		AllowedSigners: minCfg.AllowedSigners,
 		CACertPEM:      minCfg.CACertPEM,
 	}); err != nil {
@@ -53,13 +52,12 @@ func TestDeployExampleControlConfigs(t *testing.T) {
 	if fullCfg.ListenAddr == "" || fullCfg.DBPath == "" || fullCfg.AdminAPIKey == "" ||
 		fullCfg.WebhookURL == "" || fullCfg.WebhookSecret == "" ||
 		fullCfg.TLSCertFile == "" || fullCfg.TLSKeyFile == "" ||
-		fullCfg.PublicURL == "" || fullCfg.InstallArtifactsDir == "" ||
+		fullCfg.PublicURL == "" ||
 		fullCfg.AllowedSignersFile == "" || fullCfg.CACertFile == "" {
 		t.Fatalf("full control.yaml missing expected fields: %+v", fullCfg)
 	}
 	if err := bootstrap.ValidateOptions(bootstrap.Options{
 		PublicURL:      fullCfg.PublicURL,
-		ArtifactsDir:   fullCfg.InstallArtifactsDir,
 		AllowedSigners: fullCfg.AllowedSigners,
 		CACertPEM:      fullCfg.CACertPEM,
 	}); err != nil {

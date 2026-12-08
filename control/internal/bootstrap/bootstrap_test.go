@@ -1,9 +1,13 @@
 package bootstrap
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -132,16 +136,8 @@ func TestBootstrapScriptsAndBundle(t *testing.T) {
 	}
 	defer st.Close()
 
-	artDir := filepath.Join(root, "artifacts")
-	if err := os.MkdirAll(artDir, 0755); err != nil {
-		t.Fatal(err)
-	}
-	_ = os.WriteFile(filepath.Join(artDir, "romdal-agent"), []byte("agent-bin"), 0755)
-	_ = os.WriteFile(filepath.Join(artDir, "romdal-helper"), []byte("helper-bin"), 0755)
-
 	h := NewHandler(st, Options{
 		PublicURL:      "https://control.example.com:8443",
-		ArtifactsDir:   artDir,
 		AllowedSigners: "ops@romdal ssh-ed25519 AAAA # $(id)",
 	})
 	mux := http.NewServeMux()
@@ -166,6 +162,53 @@ func TestBootstrapScriptsAndBundle(t *testing.T) {
 		TTL: time.Minute,
 	})
 	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 0. Without any registered release, install.sh must fail with 503.
+	noRelReq := httptest.NewRequest(http.MethodGet, "/bootstrap/v1/install.sh?token="+installTok, nil)
+	noRelRec := httptest.NewRecorder()
+	mux.ServeHTTP(noRelRec, noRelReq)
+	if noRelRec.Code != http.StatusServiceUnavailable || !strings.Contains(noRelRec.Body.String(), "no release bundle configured") {
+		t.Fatalf("expected 503 no release bundle configured, got %d %s", noRelRec.Code, noRelRec.Body.String())
+	}
+
+	// Register a release bundle for bootstrap install.
+	var bundleBuf bytes.Buffer
+	gw := gzip.NewWriter(&bundleBuf)
+	tw := tar.NewWriter(gw)
+	for _, f := range []struct {
+		name string
+		data []byte
+	}{
+		{"romdal-agent", []byte("agent-bin")},
+		{"romdal-helper", []byte("helper-bin")},
+	} {
+		if err := tw.WriteHeader(&tar.Header{Name: f.name, Mode: 0755, Size: int64(len(f.data))}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write(f.data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	bundlePath := filepath.Join(root, "romdal-bundle-v0.2.0.tar.gz")
+	if err := os.WriteFile(bundlePath, bundleBuf.Bytes(), 0644); err != nil {
+		t.Fatal(err)
+	}
+	bundleSum := sha256.Sum256(bundleBuf.Bytes())
+	if err := st.UpsertRelease(ctx, store.ReleaseRecord{
+		Version:      "0.2.0",
+		BundlePath:   bundlePath,
+		BundleSHA256: hex.EncodeToString(bundleSum[:]),
+		ManifestJSON: json.RawMessage(`{"version":"0.2.0"}`),
+		SignaturePEM: "-----BEGIN SSH SIGNATURE-----\ntest\n-----END SSH SIGNATURE-----\n",
+	}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -285,25 +328,26 @@ func TestBootstrapScriptsAndBundle(t *testing.T) {
 		t.Fatalf("expected fail-closed enabled_actions: [] in rendered YAML, got:\n%s", emptyYAML)
 	}
 
-	for _, action := range []protocol.BootstrapAction{protocol.BootstrapActionRevoke, protocol.BootstrapActionUninstall} {
-		revTok, _, err := st.RevokeNodeWithToken(ctx, nodeID, action, time.Minute)
-		if err != nil {
-			t.Fatal(err)
-		}
-		revReq := httptest.NewRequest(http.MethodGet, "/bootstrap/v1/revoke.sh?token="+revTok, nil)
-		revRec := httptest.NewRecorder()
-		mux.ServeHTTP(revRec, revReq)
-		if revRec.Code != http.StatusOK {
-			t.Fatalf("revoke.sh (%s) failed: %d %s", action, revRec.Code, revRec.Body.String())
-		}
-		script := revRec.Body.String()
-		assertBashSyntax(t, script)
-		if !strings.Contains(script, "TARGET_NODE_ID='"+nodeID+"'") {
-			t.Fatalf("expected TARGET_NODE_ID guard in revoke.sh (%s)", action)
-		}
-		if action == protocol.BootstrapActionUninstall && !strings.Contains(script, "userdel romdal") {
-			t.Fatal("expected uninstall script to remove romdal user")
-		}
+	revTok, _, err := st.RevokeNodeWithToken(ctx, nodeID, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	revReq := httptest.NewRequest(http.MethodGet, "/bootstrap/v1/revoke.sh?token="+revTok, nil)
+	revRec := httptest.NewRecorder()
+	mux.ServeHTTP(revRec, revReq)
+	if revRec.Code != http.StatusOK {
+		t.Fatalf("revoke.sh failed: %d %s", revRec.Code, revRec.Body.String())
+	}
+	script := revRec.Body.String()
+	assertBashSyntax(t, script)
+	if !strings.Contains(script, "TARGET_NODE_ID='"+nodeID+"'") {
+		t.Fatal("expected TARGET_NODE_ID guard in revoke.sh")
+	}
+	if !strings.Contains(script, "userdel romdal") || !strings.Contains(script, "/usr/local/bin/romdal-agent") {
+		t.Fatal("expected revoke.sh to execute full host uninstallation")
+	}
+	if strings.Contains(script, "rm -f /var/lib/romdal/identity/credentials.json") {
+		t.Fatal("expected revoke.sh not to use partial credential-only cleanup")
 	}
 }
 

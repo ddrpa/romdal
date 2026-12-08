@@ -1,13 +1,8 @@
 package bootstrap
 
 import (
-	"archive/tar"
-	"bytes"
-	"compress/gzip"
 	"context"
-	"crypto/sha256"
 	"crypto/x509"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,7 +10,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -30,10 +24,9 @@ import (
 var policyNamePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
 
 // Options configures global bootstrap settings on romdal-control:
-// public URL, fallback binary artifact directory, global allowed_signers, and optional CA PEM.
+// public URL, global allowed_signers, and optional CA PEM.
 type Options struct {
 	PublicURL      string
-	ArtifactsDir   string
 	AllowedSigners string
 	CACertPEM      string
 }
@@ -236,7 +229,6 @@ func ResolveBaseURL(publicURL string, r *http.Request) string {
 type resolvedBundle struct {
 	bundleURL    string
 	bundlePath   string
-	bundleBytes  []byte
 	bundleSHA256 string
 }
 
@@ -280,75 +272,7 @@ func (h *Handler) resolveBundle(ctx context.Context, baseURL, releaseVersion str
 		}
 	}
 
-	if h.opts.ArtifactsDir != "" {
-		b, sum, err := packArtifactsDir(h.opts.ArtifactsDir)
-		if err != nil {
-			return nil, err
-		}
-		return &resolvedBundle{
-			bundleURL:    baseURL + "/bootstrap/v1/bundle",
-			bundleBytes:  b,
-			bundleSHA256: sum,
-		}, nil
-	}
-
-	return nil, fmt.Errorf("no release bundle or install_artifacts_dir configured")
-}
-
-func packArtifactsDir(dir string) ([]byte, string, error) {
-	agentPath := filepath.Join(dir, "romdal-agent")
-	helperPath := filepath.Join(dir, "romdal-helper")
-	if _, err := os.Stat(agentPath); err != nil {
-		return nil, "", fmt.Errorf("missing romdal-agent in install_artifacts_dir %q: %w", dir, err)
-	}
-	if _, err := os.Stat(helperPath); err != nil {
-		return nil, "", fmt.Errorf("missing romdal-helper in install_artifacts_dir %q: %w", dir, err)
-	}
-
-	files := map[string]string{
-		"romdal-agent":  agentPath,
-		"romdal-helper": helperPath,
-	}
-
-	names := make([]string, 0, len(files))
-	for k := range files {
-		names = append(names, k)
-	}
-	sort.Strings(names)
-
-	var buf bytes.Buffer
-	gw := gzip.NewWriter(&buf)
-	tw := tar.NewWriter(gw)
-	for _, name := range names {
-		data, err := os.ReadFile(files[name])
-		if err != nil {
-			return nil, "", err
-		}
-		mode := int64(0644)
-		if name == "romdal-agent" || name == "romdal-helper" {
-			mode = 0755
-		}
-		hdr := &tar.Header{
-			Name: name,
-			Mode: mode,
-			Size: int64(len(data)),
-		}
-		if err := tw.WriteHeader(hdr); err != nil {
-			return nil, "", err
-		}
-		if _, err := tw.Write(data); err != nil {
-			return nil, "", err
-		}
-	}
-	if err := tw.Close(); err != nil {
-		return nil, "", err
-	}
-	if err := gw.Close(); err != nil {
-		return nil, "", err
-	}
-	raw := buf.Bytes()
-	sum := sha256.Sum256(raw)
-	return raw, hex.EncodeToString(sum[:]), nil
+	return nil, fmt.Errorf("no release bundle configured")
 }
 
 func (h *Handler) handleInstallScript(w http.ResponseWriter, r *http.Request) {
@@ -407,13 +331,13 @@ func (h *Handler) handleReenrollScript(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) handleRevokeScript(w http.ResponseWriter, r *http.Request) {
 	setNoStoreHeaders(w)
 	tok := extractToken(r)
-	rec, err := h.store.InspectBootstrapToken(r.Context(), tok, protocol.BootstrapActionRevoke, protocol.BootstrapActionUninstall)
+	rec, err := h.store.InspectBootstrapToken(r.Context(), tok, protocol.BootstrapActionRevoke)
 	if err != nil {
 		writeBootstrapError(w, err)
 		return
 	}
 	baseURL := ResolveBaseURL(h.opts.PublicURL, r)
-	script := renderRevokeScript(tok, rec.TargetNodeID, baseURL, rec.Action)
+	script := renderRevokeScript(tok, rec.TargetNodeID, baseURL)
 	w.Header().Set("Content-Type", "text/x-shellscript; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_, _ = io.WriteString(w, script)
@@ -438,11 +362,6 @@ func (h *Handler) handleBundle(w http.ResponseWriter, r *http.Request) {
 		http.ServeFile(w, r, bundle.bundlePath)
 		return
 	}
-	if len(bundle.bundleBytes) > 0 {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(bundle.bundleBytes)
-		return
-	}
 	http.Error(w, "bundle hosted externally", http.StatusNotFound)
 }
 
@@ -456,7 +375,7 @@ func (h *Handler) handleRevokeAck(w http.ResponseWriter, r *http.Request) {
 	if tok == "" {
 		tok = strings.TrimSpace(req.BootstrapToken)
 	}
-	nodeID, action, err := h.store.ConfirmHostRevoke(r.Context(), tok, strings.TrimSpace(req.Hostname))
+	nodeID, err := h.store.ConfirmHostRevoke(r.Context(), tok, strings.TrimSpace(req.Hostname))
 	if err != nil {
 		writeBootstrapError(w, err)
 		return
@@ -466,7 +385,6 @@ func (h *Handler) handleRevokeAck(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"ok":      true,
 		"node_id": nodeID,
-		"mode":    action,
 	})
 }
 

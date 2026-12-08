@@ -116,7 +116,7 @@ func TestStoreLifecycleConcurrencyLeaseAndScrub(t *testing.T) {
 	wg.Wait()
 
 	// 7. Revoke immediately invalidates token.
-	if _, _, err := st.RevokeNodeWithToken(ctx, nodeID, protocol.BootstrapActionRevoke, time.Minute); err != nil {
+	if _, _, err := st.RevokeNodeWithToken(ctx, nodeID, time.Minute); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.AuthenticateNode(ctx, nodeID, nodeTok); !errors.Is(err, ErrNodeRevoked) {
@@ -254,19 +254,19 @@ func TestStoreBootstrapReenrollRevokeAndLatestRelease(t *testing.T) {
 		t.Fatalf("unexpected merged node config after reenroll: %+v", updatedNode.Config)
 	}
 
-	// 3. RevokeNodeWithToken issues a revoke/uninstall token that cannot be used for EnrollNode.
-	revTok, _, err := st.RevokeNodeWithToken(ctx, nodeID, protocol.BootstrapActionUninstall, time.Minute)
+	// 3. RevokeNodeWithToken issues a revoke token that cannot be used for EnrollNode.
+	revTok, _, err := st.RevokeNodeWithToken(ctx, nodeID, time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := st.EnrollNode(ctx, protocol.EnrollRequest{BootstrapToken: revTok, Hostname: "web-01"}); !errors.Is(err, ErrInvalidBootstrapTok) {
 		t.Fatalf("expected revoke token to be rejected by EnrollNode, got %v", err)
 	}
-	ackedNode, act, err := st.ConfirmHostRevoke(ctx, revTok, "web-01")
-	if err != nil || ackedNode != nodeID || act != protocol.BootstrapActionUninstall {
-		t.Fatalf("ConfirmHostRevoke failed: node=%s act=%s err=%v", ackedNode, act, err)
+	ackedNode, err := st.ConfirmHostRevoke(ctx, revTok, "web-01")
+	if err != nil || ackedNode != nodeID {
+		t.Fatalf("ConfirmHostRevoke failed: node=%s err=%v", ackedNode, err)
 	}
-	if _, _, err := st.ConfirmHostRevoke(ctx, revTok, "web-01"); !errors.Is(err, ErrInvalidBootstrapTok) {
+	if _, err := st.ConfirmHostRevoke(ctx, revTok, "web-01"); !errors.Is(err, ErrInvalidBootstrapTok) {
 		t.Fatalf("expected replay of ConfirmHostRevoke to fail, got %v", err)
 	}
 

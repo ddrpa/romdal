@@ -1,7 +1,9 @@
 package test
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/hmac"
@@ -604,7 +606,6 @@ func TestEndToEndBootstrapReenrollAndRevoke(t *testing.T) {
 		"--tls-cert", tlsCertPath,
 		"--tls-key", tlsKeyPath,
 		"--public-url", baseURL,
-		"--install-artifacts-dir", binDir,
 		"--allowed-signers-file", signersPath,
 		"--ca-cert-file", tlsCertPath,
 	)
@@ -616,6 +617,55 @@ func TestEndToEndBootstrapReenrollAndRevoke(t *testing.T) {
 		_ = ctrlCmd.Wait()
 	}()
 	waitForHealth(t, httpClient, baseURL+"/healthz")
+
+	// Register a release bundle via POST /api/v1/releases for bootstrap install.
+	var bundleBuf bytes.Buffer
+	gw := gzip.NewWriter(&bundleBuf)
+	tw := tar.NewWriter(gw)
+	for _, bf := range []struct {
+		name string
+		path string
+	}{
+		{"romdal-agent", agentBin},
+		{"romdal-helper", helperBin},
+	} {
+		data, err := os.ReadFile(bf.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := tw.WriteHeader(&tar.Header{Name: bf.name, Mode: 0755, Size: int64(len(data))}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write(data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	bundlePath := filepath.Join(root, "romdal-bundle-v0.2.0.tar.gz")
+	if err := os.WriteFile(bundlePath, bundleBuf.Bytes(), 0644); err != nil {
+		t.Fatal(err)
+	}
+	bundleSum := sha256.Sum256(bundleBuf.Bytes())
+	relPayload, _ := json.Marshal(map[string]any{
+		"version":       "0.2.0",
+		"bundle_path":   bundlePath,
+		"bundle_sha256": hex.EncodeToString(bundleSum[:]),
+		"manifest_json": map[string]any{"version": "0.2.0"},
+		"signature_pem": "-----BEGIN SSH SIGNATURE-----\ntest\n-----END SSH SIGNATURE-----\n",
+	})
+	relReq, _ := http.NewRequest(http.MethodPost, baseURL+"/api/v1/releases", bytes.NewReader(relPayload))
+	relReq.Header.Set("Authorization", "Bearer "+adminKey)
+	relReq.Header.Set("Content-Type", "application/json")
+	relResp, err := httpClient.Do(relReq)
+	if err != nil || relResp.StatusCode != http.StatusCreated {
+		t.Fatalf("create release failed: err=%v resp=%+v", err, relResp)
+	}
+	relResp.Body.Close()
 
 	// 0. Bootstrap-tokens request enabling cert actions without policies must be rejected with 400.
 	badTokReq, _ := http.NewRequest(http.MethodPost, baseURL+"/api/v1/bootstrap-tokens", strings.NewReader(`{"ttl_seconds":120,"config":{"enabled_actions":["cert.deploy"]}}`))
@@ -823,52 +873,53 @@ use_sudo: false
 		t.Fatalf("expected updated site-v2 policy and preserved enabled_actions, got %+v", nodeView2.Config)
 	}
 
-	// 5. Revoke in both modes ('revoke' and 'uninstall') + revoke-ack.
-	for _, mode := range []string{"revoke", "uninstall"} {
-		revReq, _ := http.NewRequest(http.MethodPost, baseURL+"/api/v1/nodes/"+nodeID+"/revoke", strings.NewReader(`{"mode":"`+mode+`"}`))
-		revReq.Header.Set("Authorization", "Bearer "+adminKey)
-		revReq.Header.Set("Content-Type", "application/json")
-		revResp, err := httpClient.Do(revReq)
-		if err != nil || revResp.StatusCode != http.StatusOK {
-			t.Fatalf("revoke (%s) failed: err=%v resp=%+v", mode, err, revResp)
-		}
-		var revOut struct {
-			BootstrapToken string `json:"bootstrap_token"`
-			ScriptURL      string `json:"script_url"`
-		}
-		_ = json.NewDecoder(revResp.Body).Decode(&revOut)
-		revResp.Body.Close()
+	// 5. Revoke (which returns full host uninstall script) + revoke-ack.
+	revReq, _ := http.NewRequest(http.MethodPost, baseURL+"/api/v1/nodes/"+nodeID+"/revoke", strings.NewReader(`{}`))
+	revReq.Header.Set("Authorization", "Bearer "+adminKey)
+	revReq.Header.Set("Content-Type", "application/json")
+	revResp, err := httpClient.Do(revReq)
+	if err != nil || revResp.StatusCode != http.StatusOK {
+		t.Fatalf("revoke failed: err=%v resp=%+v", err, revResp)
+	}
+	var revOut struct {
+		BootstrapToken string `json:"bootstrap_token"`
+		ScriptURL      string `json:"script_url"`
+	}
+	_ = json.NewDecoder(revResp.Body).Decode(&revOut)
+	revResp.Body.Close()
 
-		revScResp, err := httpClient.Get(revOut.ScriptURL)
-		if err != nil || revScResp.StatusCode != http.StatusOK {
-			t.Fatalf("GET revoke.sh (%s) failed: err=%v resp=%+v", mode, err, revScResp)
-		}
-		revScBytes, _ := io.ReadAll(revScResp.Body)
-		revScResp.Body.Close()
-		assertBashSyntaxE2E(t, string(revScBytes))
-
-		ackReq, _ := http.NewRequest(http.MethodPost, baseURL+"/bootstrap/v1/revoke-ack", strings.NewReader(`{"hostname":"e2e-host","mode":"`+mode+`"}`))
-		ackReq.Header.Set("Authorization", "Bearer "+revOut.BootstrapToken)
-		ackReq.Header.Set("Content-Type", "application/json")
-		ackResp, err := httpClient.Do(ackReq)
-		if err != nil || ackResp.StatusCode != http.StatusOK {
-			t.Fatalf("revoke-ack (%s) failed: err=%v resp=%+v", mode, err, ackResp)
-		}
-		ackResp.Body.Close()
-
-		// Replay revoke-ack must return 401.
-		ackReplay, _ := http.NewRequest(http.MethodPost, baseURL+"/bootstrap/v1/revoke-ack", strings.NewReader(`{}`))
-		ackReplay.Header.Set("Authorization", "Bearer "+revOut.BootstrapToken)
-		ackReplayResp, err := httpClient.Do(ackReplay)
-		if err != nil || ackReplayResp.StatusCode != http.StatusUnauthorized {
-			t.Fatalf("expected 401 on revoke-ack replay (%s), got err=%v resp=%+v", mode, err, ackReplayResp)
-		}
-		ackReplayResp.Body.Close()
+	revScResp, err := httpClient.Get(revOut.ScriptURL)
+	if err != nil || revScResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET revoke.sh failed: err=%v resp=%+v", err, revScResp)
+	}
+	revScBytes, _ := io.ReadAll(revScResp.Body)
+	revScResp.Body.Close()
+	assertBashSyntaxE2E(t, string(revScBytes))
+	if !strings.Contains(string(revScBytes), "userdel romdal") {
+		t.Fatalf("expected revoke.sh to execute full uninstall (userdel romdal)")
 	}
 
-	// 6. Wait for webhook events: node.enrolled, node.reenrolled, node.revoked, node.host_revoked, node.uninstalled.
+	ackReq, _ := http.NewRequest(http.MethodPost, baseURL+"/bootstrap/v1/revoke-ack", strings.NewReader(`{"hostname":"e2e-host"}`))
+	ackReq.Header.Set("Authorization", "Bearer "+revOut.BootstrapToken)
+	ackReq.Header.Set("Content-Type", "application/json")
+	ackResp, err := httpClient.Do(ackReq)
+	if err != nil || ackResp.StatusCode != http.StatusOK {
+		t.Fatalf("revoke-ack failed: err=%v resp=%+v", err, ackResp)
+	}
+	ackResp.Body.Close()
+
+	// Replay revoke-ack must return 401.
+	ackReplay, _ := http.NewRequest(http.MethodPost, baseURL+"/bootstrap/v1/revoke-ack", strings.NewReader(`{}`))
+	ackReplay.Header.Set("Authorization", "Bearer "+revOut.BootstrapToken)
+	ackReplayResp, err := httpClient.Do(ackReplay)
+	if err != nil || ackReplayResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on revoke-ack replay, got err=%v resp=%+v", err, ackReplayResp)
+	}
+	ackReplayResp.Body.Close()
+
+	// 6. Wait for webhook events: node.enrolled, node.reenrolled, node.revoked, node.uninstalled.
 	deadline := time.Now().Add(5 * time.Second)
-	wantEvents := []string{"node.enrolled", "node.reenrolled", "node.revoked", "node.host_revoked", "node.uninstalled"}
+	wantEvents := []string{"node.enrolled", "node.reenrolled", "node.revoked", "node.uninstalled"}
 	for time.Now().Before(deadline) {
 		whMu.Lock()
 		joined := strings.Join(whEvents, ",")

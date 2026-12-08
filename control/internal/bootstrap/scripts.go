@@ -153,7 +153,7 @@ func renderReenrollScript(tok, targetNodeID, baseURL string, opts Options, effec
 	return b.String(), nil
 }
 
-func renderRevokeScript(tok, targetNodeID, baseURL string, action protocol.BootstrapAction) string {
+func renderRevokeScript(tok, targetNodeID, baseURL string) string {
 	ackURL := strings.TrimRight(baseURL, "/") + "/bootstrap/v1/revoke-ack"
 	var b strings.Builder
 	b.WriteString("#!/usr/bin/env bash\n")
@@ -168,7 +168,6 @@ func renderRevokeScript(tok, targetNodeID, baseURL string, action protocol.Boots
 
 	b.WriteString("    local BOOTSTRAP_TOKEN=" + shellQuote(tok) + "\n")
 	b.WriteString("    local ACK_URL=" + shellQuote(ackURL) + "\n")
-	b.WriteString("    local MODE=" + shellQuote(string(action)) + "\n")
 	b.WriteString("    local TMP_CA=''\n")
 	b.WriteString("    trap '[[ -n \"$TMP_CA\" ]] && rm -f \"$TMP_CA\"' EXIT\n")
 	b.WriteString("    if [[ -f /etc/romdal/ca.crt ]]; then\n")
@@ -177,15 +176,11 @@ func renderRevokeScript(tok, targetNodeID, baseURL string, action protocol.Boots
 	b.WriteString("    fi\n\n")
 
 	b.WriteString("    systemctl disable --now romdal-agent.timer romdal-agent.service 2>/dev/null || true\n")
-	if action == protocol.BootstrapActionUninstall {
-		b.WriteString("    rm -f /etc/systemd/system/romdal-agent.timer /etc/systemd/system/romdal-agent.service\n")
-		b.WriteString("    systemctl daemon-reload 2>/dev/null || true\n")
-		b.WriteString("    rm -f /etc/sudoers.d/romdal-agent /usr/local/bin/romdal-agent /usr/local/libexec/romdal-helper /usr/local/libexec/romdal-boot-guard.sh\n")
-		b.WriteString("    rm -rf /var/lib/romdal /etc/romdal /etc/romdal-helper /var/lib/romdal-helper /usr/share/romdal-helper\n")
-		b.WriteString("    userdel romdal 2>/dev/null || true\n")
-	} else {
-		b.WriteString("    rm -f /var/lib/romdal/identity/credentials.json /var/lib/romdal/state.db /var/lib/romdal/agent.lock\n")
-	}
+	b.WriteString("    rm -f /etc/systemd/system/romdal-agent.timer /etc/systemd/system/romdal-agent.service\n")
+	b.WriteString("    systemctl daemon-reload 2>/dev/null || true\n")
+	b.WriteString("    rm -f /etc/sudoers.d/romdal-agent /usr/local/bin/romdal-agent /usr/local/libexec/romdal-helper /usr/local/libexec/romdal-boot-guard.sh\n")
+	b.WriteString("    rm -rf /var/lib/romdal /etc/romdal /etc/romdal-helper /var/lib/romdal-helper /usr/share/romdal-helper\n")
+	b.WriteString("    userdel romdal 2>/dev/null || true\n")
 
 	b.WriteString("\n    local CURL_ARGS=(-fsSL -X POST -H 'Content-Type: application/json')\n")
 	b.WriteString("    if [[ -n \"$TMP_CA\" ]]; then\n")
@@ -193,10 +188,10 @@ func renderRevokeScript(tok, targetNodeID, baseURL string, action protocol.Boots
 	b.WriteString("    fi\n")
 	b.WriteString("    local HOST_NAME\n")
 	b.WriteString("    HOST_NAME=\"$(hostname 2>/dev/null || echo unknown)\"\n")
-	b.WriteString("    curl \"${CURL_ARGS[@]}\" --config - -d \"{\\\"hostname\\\":\\\"${HOST_NAME}\\\",\\\"mode\\\":\\\"${MODE}\\\"}\" \"$ACK_URL\" <<EOF\n")
+	b.WriteString("    curl \"${CURL_ARGS[@]}\" --config - -d \"{\\\"hostname\\\":\\\"${HOST_NAME}\\\"}\" \"$ACK_URL\" <<EOF\n")
 	b.WriteString("header = \"Authorization: Bearer ${BOOTSTRAP_TOKEN}\"\n")
 	b.WriteString("EOF\n")
-	b.WriteString("    echo \"Römdal host ${MODE} completed.\"\n")
+	b.WriteString("    echo 'Römdal host uninstalled and revoked successfully.'\n")
 	b.WriteString("}\n\n")
 	b.WriteString("main \"$@\"\n")
 	return b.String()

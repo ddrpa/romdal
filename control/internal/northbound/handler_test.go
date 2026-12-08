@@ -57,7 +57,7 @@ func TestListNodesByDomain(t *testing.T) {
 	nodeB := enroll("web-b", []string{protocol.ActionCertChallengeMount, "custom.noop"}, []string{"other.example.net"})
 	nodeCustomOnly := enroll("web-custom", []string{"custom.noop"}, []string{"www.example.com"})
 	nodeRevoked := enroll("web-revoked", []string{protocol.ActionCertDeploy}, []string{"www.example.com"})
-	if _, _, err := st.RevokeNodeWithToken(ctx, nodeRevoked, protocol.BootstrapActionRevoke, time.Minute); err != nil {
+	if _, _, err := st.RevokeNodeWithToken(ctx, nodeRevoked, time.Minute); err != nil {
 		t.Fatal(err)
 	}
 

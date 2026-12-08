@@ -243,28 +243,17 @@ func (h *Handler) handleCreateReenrollToken(w http.ResponseWriter, r *http.Reque
 func (h *Handler) handleRevokeNode(w http.ResponseWriter, r *http.Request) {
 	nodeID := r.PathValue("node_id")
 	var req struct {
-		Mode       string `json:"mode"`
-		TTLSeconds int    `json:"ttl_seconds"`
+		TTLSeconds int `json:"ttl_seconds"`
 	}
 	if err := decodeOptionalJSON(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid json")
-		return
-	}
-	action := protocol.BootstrapActionRevoke
-	switch strings.ToLower(strings.TrimSpace(req.Mode)) {
-	case "", "revoke":
-		action = protocol.BootstrapActionRevoke
-	case "uninstall":
-		action = protocol.BootstrapActionUninstall
-	default:
-		writeError(w, http.StatusBadRequest, "invalid mode: must be 'revoke' or 'uninstall'")
 		return
 	}
 	ttl := 15 * time.Minute
 	if req.TTLSeconds > 0 {
 		ttl = time.Duration(req.TTLSeconds) * time.Second
 	}
-	tok, exp, err := h.store.RevokeNodeWithToken(r.Context(), nodeID, action, ttl)
+	tok, exp, err := h.store.RevokeNodeWithToken(r.Context(), nodeID, ttl)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "node not found")
@@ -277,7 +266,6 @@ func (h *Handler) handleRevokeNode(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"node_id":         nodeID,
 		"status":          protocol.NodeStatusRevoked,
-		"mode":            action,
 		"bootstrap_token": tok,
 		"expires_at":      exp,
 		"script_url":      scriptURL,

@@ -1,4 +1,4 @@
-# Römdal 控制面完整参考配置（覆盖 controlConfig 全部 13 个受支持字段）
+# Römdal 控制面完整参考配置（覆盖 controlConfig 全部 12 个受支持字段）
 # 场景：控制面内置 TLS（:8443）+ 私有 CA 下发 + Outbox Webhook 推送 + OpenSSH 发版验签
 
 # 监听地址（默认 ":8443"）
@@ -21,9 +21,6 @@ tls_key_file: "/etc/romdal-control/server.key"
 # 对外可达的控制面根地址：用于生成一键安装脚本链接并写入节点 agent.yaml 的 control_url；
 # 若留空，则回退为请求的 Host 与 X-Forwarded-Proto（或 r.TLS）自动推断
 public_url: "https://control.example.com:8443"
-
-# 当 releases 表为空时，作为一键安装二进制包兜底目录（需包含 romdal-agent 与 romdal-helper）
-install_artifacts_dir: "/var/lib/romdal-control/artifacts"
 
 # 全局发版验签公钥列表（安装与重注册时自动下发至节点 /etc/romdal-helper/allowed_signers）
 # 支持文件形式（allowed_signers_file）或内联形式（allowed_signers）；内联非空时优先于文件

@@ -193,7 +193,7 @@ Römdal 的任务与命令分为 4 个层次：
 
 | 命令形式 | 主要参数 / 环境变量 | 执行操作 |
 | :--- | :--- | :--- |
-| `romdal-control [flags]` | `--config`（`control.yaml` 路径）<br>`--listen`（默认 `:8443`）<br>`--db`（默认 `/var/lib/romdal-control/romdal.db`）<br>`--admin-key`（或 `ROMDAL_ADMIN_API_KEY`，必填）<br>`--webhook-url`、`--webhook-secret`（或 `ROMDAL_WEBHOOK_SECRET`）<br>`--tls-cert`、`--tls-key`（需成对指定；均省略时以 HTTP 启动）<br>`--public-url`、`--install-artifacts-dir`<br>`--allowed-signers` / `--allowed-signers-file`<br>`--ca-cert-file` | 打开 SQLite（WAL 模式），挂载 `/api/v1/*` 北向管理接口、`/agent/v1/*` 南向节点接口、`/bootstrap/v1/*` 引导端点及 `/healthz`；若配置了 `webhook_url` 则启动异步 Outbox Webhook 推送协程 |
+| `romdal-control [flags]` | `--config`（`control.yaml` 路径）<br>`--listen`（默认 `:8443`）<br>`--db`（默认 `/var/lib/romdal-control/romdal.db`）<br>`--admin-key`（或 `ROMDAL_ADMIN_API_KEY`，必填）<br>`--webhook-url`、`--webhook-secret`（或 `ROMDAL_WEBHOOK_SECRET`）<br>`--tls-cert`、`--tls-key`（需成对指定；均省略时以 HTTP 启动）<br>`--public-url`<br>`--allowed-signers` / `--allowed-signers-file`<br>`--ca-cert-file` | 打开 SQLite（WAL 模式），挂载 `/api/v1/*` 北向管理接口、`/agent/v1/*` 南向节点接口、`/bootstrap/v1/*` 引导端点及 `/healthz`；若配置了 `webhook_url` 则启动异步 Outbox Webhook 推送协程 |
 | `romdal-control --version` | 无 | 输出当前编译版本 `version.Version` |
 
 ### 5.4 运维守卫、引导脚本与构建命令
@@ -202,7 +202,7 @@ Römdal 的任务与命令分为 4 个层次：
 * **控制面 Bootstrap 引导端点**（[control/internal/bootstrap/handler.go](../control/internal/bootstrap/handler.go)）：
   * `GET /bootstrap/v1/install.sh?token=<tok>`：目标机一键安装、初始化目录与策略、`--self-check`、`enroll` 并启用 `romdal-agent.timer`。
   * `GET /bootstrap/v1/reenroll.sh?token=<tok>`：原地重注册（复用原 `node_id`，可同步覆盖 `policies.d/*.yaml`）。
-  * `GET /bootstrap/v1/revoke.sh?token=<tok>`：支持 `revoke`（仅清理本地凭证与状态）与 `uninstall`（停止服务并彻底卸载二进制、配置与用户），并回调 `POST /bootstrap/v1/revoke-ack`。
+  * `GET /bootstrap/v1/revoke.sh?token=<tok>`：停止服务并彻底卸载二进制、配置、策略与 `romdal` 用户，随后回调 `POST /bootstrap/v1/revoke-ack` 触发 `node.uninstalled` 事件。
 * **Makefile 构建与发版命令**（[Makefile](../Makefile)）：
   * `make build`（等价于 `build-control` + `build-agent` + `build-helper`，强制 `CGO_ENABLED=0` 静态编译至 `bin/`）
   * `make test`（运行 `go test -race ./...`）

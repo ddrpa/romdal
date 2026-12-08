@@ -206,14 +206,14 @@ romdal ALL=(root) NOPASSWD: /usr/local/libexec/romdal-helper ""
 * 凭证吊销与一键重注册/卸载（单 Token 设计）：一期刻意不引入在线 `sys.rekey`（小规模纯拉取架构下，若旧 Token 已泄露则在线轮换无法阻止攻击者抢先拉取新 Token，反而增加双槽状态机与明文 Token 在任务表流转的风险）。节点凭据泄露或需更换时：
   * 统一在线安装：不存在离线安装脚本。全局 `public_url`（即下发给节点的 `control_url`）、`allowed_signers` 与可选 `ca_cert_pem` 统一配置在 `romdal-control`；调用 `POST /api/v1/bootstrap-tokens` 时必须提供 `config.policies`，控制面生成一次性引导令牌并返回 `curl -fsSL "https://.../bootstrap/v1/install.sh?token=<tok>" | sudo bash`，节点注册时将 `config_json` 持久化到 `nodes` 表（Spring Boot 控制台本身无状态，不额外存储配置）；
   * 原地重注册：调用 `POST /api/v1/nodes/{node_id}/reenroll-tokens` 默认同事务吊销旧凭证并签发 `reenroll` 令牌；省略的 `config` 字段自动复用 `nodes.config_json`（未传 `policies` 时保留目标机现有策略，传入新 `policies` 时先清空旧 `policies.d/*.yaml` 再全量写入），目标机执行 `reenroll.sh` 后原地复用原 `node_id` 恢复 `ACTIVE` 并轮换 `node_token`；
-  * 两模式吊销：调用 `POST /api/v1/nodes/{node_id}/revoke`（支持 `mode: "revoke"` 停用清凭证 或 `mode: "uninstall"` 彻底卸载）立即清空 `token_hash` 并置 `REVOKED` 秒级封禁，目标机执行 `revoke.sh` 清理后回调 `POST /bootstrap/v1/revoke-ack` 触发 `node.host_revoked`/`node.uninstalled` Webhook。
+  * 吊销与一键卸载：调用 `POST /api/v1/nodes/{node_id}/revoke` 立即清空 `token_hash`、置为 `REVOKED` 秒级封禁并触发 `node.revoked` Webhook；目标机执行 `revoke.sh` 停止服务并彻底卸载二进制、配置、策略与 `romdal` 用户后，回调 `POST /bootstrap/v1/revoke-ack` 触发 `node.uninstalled` Webhook。
 * 北向与 Webhook 鉴权：上层管理控制台调用 `/api/v1/*` 时携带静态 `Authorization: Bearer <admin_api_key>`（服务端采用恒定时间比对）；控制面推送 Webhook 时附带 `X-Romdal-Timestamp`、`X-Romdal-Event-ID`、`X-Romdal-Event-Type` 与 `X-Romdal-Signature: sha256=<HMAC-SHA256(secret, timestamp + "." + raw_body)>` 防重放。
 
 2. SQLite 配置与核心表结构（`internal/store`）：
 * 连接启用 `PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;`，所有写操作经由单写互斥锁或串行通道收敛，彻底消除 `SQLITE_BUSY`。
 * 核心表：
   * `nodes`：`node_id` (PK), `hostname`, `token_hash`, `status` (`ACTIVE`/`REVOKED`), `capabilities_json`, `config_json`, `current_mode` (`cruise`/`burst`), `agent_version`, `last_seen_at`, `created_at`
-  * `bootstrap_tokens`：`token_hash` (PK), `action` (`install`/`reenroll`/`revoke`/`uninstall`), `target_node_id`, `tags_json`, `config_json`, `expires_at`, `used_at`, `created_at`
+  * `bootstrap_tokens`：`token_hash` (PK), `action` (`install`/`reenroll`/`revoke`), `target_node_id`, `tags_json`, `config_json`, `expires_at`, `used_at`, `created_at`
   * `tasks`：`task_id` (PK), `node_id`, `task_type`, `priority` (INT, `sys.*`=100, 业务任务=0), `remote_params_json`, `result_json`, `status` (`PENDING`/`DISPATCHED`/`ACKED`/`DEAD_LETTER`/`CANCELLED`), `retry_count`, `last_error`, `created_at`, `dispatched_at`, `acked_at`
   * `outbox_events`：`event_id` (PK), `event_type`, `payload_json`, `delivery_status` (`PENDING`/`DELIVERED`/`FAILED`), `retry_count`, `next_retry_at`, `created_at`
   * `releases`：`version` (PK), `bundle_url`, `bundle_path`, `bundle_sha256`, `manifest_json`, `signature_pem`, `created_at`

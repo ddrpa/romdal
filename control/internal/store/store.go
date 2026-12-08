@@ -239,7 +239,7 @@ func (s *Store) CreateBootstrapToken(ctx context.Context, tags map[string]string
 	})
 }
 
-// CreateBootstrapTokenWithSpec stores a short-lived one-time bootstrap token for install, reenroll, revoke, or uninstall.
+// CreateBootstrapTokenWithSpec stores a short-lived one-time bootstrap token for install, reenroll, or revoke.
 func (s *Store) CreateBootstrapTokenWithSpec(ctx context.Context, in CreateBootstrapTokenInput) (string, time.Time, error) {
 	if in.Action == "" {
 		in.Action = protocol.BootstrapActionInstall
@@ -275,7 +275,7 @@ func (s *Store) CreateBootstrapTokenWithSpec(ctx context.Context, in CreateBoots
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if in.Action == protocol.BootstrapActionReenroll || in.Action == protocol.BootstrapActionRevoke || in.Action == protocol.BootstrapActionUninstall {
+	if in.Action == protocol.BootstrapActionReenroll || in.Action == protocol.BootstrapActionRevoke {
 		if in.TargetNodeID == "" {
 			return "", time.Time{}, ErrNotFound
 		}
@@ -610,14 +610,8 @@ func (s *Store) ListNodes(ctx context.Context) ([]NodeRecord, error) {
 	return out, rows.Err()
 }
 
-// RevokeNodeWithToken immediately revokes nodeID and issues a one-time revoke/uninstall host cleanup token.
-func (s *Store) RevokeNodeWithToken(ctx context.Context, nodeID string, action protocol.BootstrapAction, ttl time.Duration) (string, time.Time, error) {
-	if action == "" {
-		action = protocol.BootstrapActionRevoke
-	}
-	if action != protocol.BootstrapActionRevoke && action != protocol.BootstrapActionUninstall {
-		return "", time.Time{}, fmt.Errorf("invalid revoke action %q", action)
-	}
+// RevokeNodeWithToken immediately revokes nodeID and issues a one-time revoke host uninstall token.
+func (s *Store) RevokeNodeWithToken(ctx context.Context, nodeID string, ttl time.Duration) (string, time.Time, error) {
 	if ttl <= 0 {
 		ttl = 15 * time.Minute
 	}
@@ -649,7 +643,6 @@ func (s *Store) RevokeNodeWithToken(ctx context.Context, nodeID string, action p
 	}
 	if err := insertOutboxTx(ctx, tx, "node.revoked", map[string]any{
 		"node_id":    nodeID,
-		"mode":       string(action),
 		"revoked_at": now,
 	}, now); err != nil {
 		return "", time.Time{}, err
@@ -657,7 +650,7 @@ func (s *Store) RevokeNodeWithToken(ctx context.Context, nodeID string, action p
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO bootstrap_tokens (token_hash, action, target_node_id, tags_json, config_json, expires_at, created_at)
 		 VALUES (?, ?, ?, '{}', '{}', ?, ?)`,
-		HashToken(tok), string(action), nodeID, exp, now,
+		HashToken(tok), string(protocol.BootstrapActionRevoke), nodeID, exp, now,
 	); err != nil {
 		return "", time.Time{}, err
 	}
@@ -667,10 +660,10 @@ func (s *Store) RevokeNodeWithToken(ctx context.Context, nodeID string, action p
 	return tok, exp, nil
 }
 
-// ConfirmHostRevoke redeems a revoke/uninstall token after host cleanup and emits node.host_revoked or node.uninstalled.
-func (s *Store) ConfirmHostRevoke(ctx context.Context, rawToken, hostname string) (string, protocol.BootstrapAction, error) {
+// ConfirmHostRevoke redeems a revoke token after host uninstallation and emits node.uninstalled.
+func (s *Store) ConfirmHostRevoke(ctx context.Context, rawToken, hostname string) (string, error) {
 	if rawToken == "" {
-		return "", "", ErrInvalidBootstrapTok
+		return "", ErrInvalidBootstrapTok
 	}
 	now := time.Now().UTC()
 	tokHash := HashToken(rawToken)
@@ -680,25 +673,22 @@ func (s *Store) ConfirmHostRevoke(ctx context.Context, rawToken, hostname string
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return "", "", err
+		return "", err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var (
-		action       protocol.BootstrapAction
-		targetNodeID string
-	)
+	var targetNodeID string
 	err = tx.QueryRowContext(ctx,
-		`SELECT action, target_node_id
+		`SELECT target_node_id
 		 FROM bootstrap_tokens
-		 WHERE token_hash = ? AND used_at IS NULL AND expires_at > ? AND action IN (?, ?)`,
-		tokHash, now, string(protocol.BootstrapActionRevoke), string(protocol.BootstrapActionUninstall),
-	).Scan(&action, &targetNodeID)
+		 WHERE token_hash = ? AND used_at IS NULL AND expires_at > ? AND action = ?`,
+		tokHash, now, string(protocol.BootstrapActionRevoke),
+	).Scan(&targetNodeID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return "", "", ErrInvalidBootstrapTok
+			return "", ErrInvalidBootstrapTok
 		}
-		return "", "", err
+		return "", err
 	}
 
 	res, err := tx.ExecContext(ctx,
@@ -706,36 +696,31 @@ func (s *Store) ConfirmHostRevoke(ctx context.Context, rawToken, hostname string
 		now, tokHash,
 	)
 	if err != nil {
-		return "", "", err
+		return "", err
 	}
 	if n, _ := res.RowsAffected(); n != 1 {
-		return "", "", ErrInvalidBootstrapTok
+		return "", ErrInvalidBootstrapTok
 	}
 
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE nodes SET status = ?, token_hash = '' WHERE node_id = ?`,
 		string(protocol.NodeStatusRevoked), targetNodeID,
 	); err != nil {
-		return "", "", err
+		return "", err
 	}
 
-	eventType := "node.host_revoked"
-	if action == protocol.BootstrapActionUninstall {
-		eventType = "node.uninstalled"
-	}
-	if err := insertOutboxTx(ctx, tx, eventType, map[string]any{
+	if err := insertOutboxTx(ctx, tx, "node.uninstalled", map[string]any{
 		"node_id":      targetNodeID,
 		"hostname":     hostname,
-		"mode":         string(action),
 		"confirmed_at": now,
 	}, now); err != nil {
-		return "", "", err
+		return "", err
 	}
 
 	if err := tx.Commit(); err != nil {
-		return "", "", err
+		return "", err
 	}
-	return targetNodeID, action, nil
+	return targetNodeID, nil
 }
 
 // SubmitTaskInput carries parameters for transactional task submission.

@@ -24,11 +24,11 @@
 ## 最小示例快速启动（Nginx 终结 TLS）
 
 1. 将 [minimal/nginx-control.conf](./minimal/nginx-control.conf) 放入 Nginx 配置目录并填入域名与公网 CA 证书路径，重载 Nginx。
-2. 参考 [minimal/control.yaml](./minimal/control.yaml) 准备控制面配置（确保 `db_path` 所在目录 `/var/lib/romdal-control` 已存在，且 `install_artifacts_dir` 下已放入 `romdal-agent` 与 `romdal-helper`），启动控制面：
+2. 参考 [minimal/control.yaml](./minimal/control.yaml) 准备控制面配置（确保 `db_path` 所在目录 `/var/lib/romdal-control` 已存在），启动控制面：
    ```bash
    ./bin/romdal-control --config /etc/romdal-control/control.yaml
    ```
-3. 通过北向接口 `POST /api/v1/bootstrap-tokens` 提交节点策略（字段可参考 [minimal/site-example.yaml](./minimal/site-example.yaml)）并执行返回的一键安装命令。
+3. 通过 `POST /api/v1/releases` 注册发版包（`romdal-bundle-v<VERSION>.tar.gz`），再通过北向接口 `POST /api/v1/bootstrap-tokens` 提交节点策略（字段可参考 [minimal/site-example.yaml](./minimal/site-example.yaml)）并执行返回的一键安装命令。
 
 ---
 

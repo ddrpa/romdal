@@ -29,7 +29,7 @@ Römdal 将 `romdal-agent` 与 `romdal-helper` 作为**统一版本、纯静态�
 
 控制面 `romdal-control` 通过 SQLite 的 `releases` 表管理已注册的发布版本（见 [control/internal/store/store.go](../control/internal/store/store.go)），核心字段包括 `version`（主键）、`bundle_url`、`bundle_path`、`bundle_sha256`、`manifest_json` 与 `signature_pem`。
 
-制品托管支持以下三种方式：
+制品托管支持以下两种方式：
 
 1. **控制面本地文件托管（推荐用于无外网隔离环境）**：
    * 将 `.tar.gz` 放置在控制面主机磁盘，并在注册版本时传入 `bundle_path`。
@@ -37,9 +37,6 @@ Römdal 将 `romdal-agent` 与 `romdal-helper` 作为**统一版本、纯静态�
 2. **外部 HTTPS 托管**：
    * 将 `.tar.gz` 上传至外部对象存储或静态文件服务器，在注册版本时传入 `bundle_url`（留空 `bundle_path`）。
    * 非调试模式下，`romdal-agent` 强制要求下载链接为 `https://`，并拦截 HTTP 重定向降级（[agent/internal/engine/client.go](../agent/internal/engine/client.go)）。
-3. **首次安装兜底目录（`install_artifacts_dir`）**：
-   * 在控制面配置文件（参考 [deploy/examples/full/control.yaml](./deploy/examples/full/control.yaml)）或启动参数 `--install-artifacts-dir` 中配置目录路径（内部需包含 `romdal-agent` 与 `romdal-helper`）。
-   * 当 `releases` 表为空且新节点执行一键安装时，控制面会实时将该目录动态打包为 `.tar.gz` 并计算 SHA-256 下发（[control/internal/bootstrap/handler.go](../control/internal/bootstrap/handler.go)）。
 
 ---
 
@@ -98,7 +95,7 @@ make release-bundle VERSION=0.2.0 SIGN_KEY=/path/to/release_ed25519
 2. 版本选择规则：
    * 若在 `config.release_version` 中指定了版本号，则安装该指定版本；
    * 若省略 `config.release_version`，控制面自动从 `releases` 表中选出 **SemVer 最高版本**；
-   * 若 `releases` 表为空，则回退使用 `install_artifacts_dir` 实时打包下发。
+   * 若 `releases` 表为空（未注册任何版本），控制面将拒绝下发安装脚本并返回 503。
 3. 目标机执行 `install.sh`（[control/internal/bootstrap/scripts.go](../control/internal/bootstrap/scripts.go)）完成归档包下载、SHA-256 校验、双二进制与守卫脚本安装、`--self-check` 预检、`enroll` 注册以及 `romdal-agent.timer` 启动。
 
 > [!NOTE]

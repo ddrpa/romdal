@@ -197,7 +197,7 @@ curl -sS -X POST https://control.example.com:8443/api/v1/tasks \
 | `GET /api/v1/nodes` | 查询节点列表、能力视图与持久化配置（支持 `?domain=<domain>` 按域名筛选活跃节点） |
 | `GET /api/v1/nodes/{node_id}` | 查询单个节点详情（含持久化 `config` 与 `policies`） |
 | `POST /api/v1/nodes/{node_id}/reenroll-tokens` | 签发原地重注册令牌（默认立即吊销旧凭证，复用原 `node_id`；未传 `policies` 保留现有策略，传入 `policies` 则先清空再全量同步） |
-| `POST /api/v1/nodes/{node_id}/revoke` | 立即吊销节点凭证（支持 `mode`: `revoke` / `uninstall`，返回宿主机清理命令） |
+| `POST /api/v1/nodes/{node_id}/revoke` | 立即吊销节点凭证，并返回宿主机一键卸载命令 |
 | `POST /api/v1/nodes/{node_id}/mode` | 下发高优先级 `sys.mode` 切换指令（`cruise`/`burst`） |
 | `POST /api/v1/tasks` | 投递单任务（支持 `auto_burst` 唤醒节点，编排由上层控制台负责） |
 | `GET /api/v1/tasks/{task_id}` | 查询任务状态（终态自动脱敏 `private_key_pem`） |
@@ -222,7 +222,7 @@ curl -sS -X POST https://control.example.com:8443/api/v1/tasks \
 
 ### Webhook 异步回推校验
 
-控制面通过 Outbox 事务表以指数退避推送事件（`node.enrolled`、`node.reenrolled`、`node.revoked`、`node.host_revoked`、`node.uninstalled`、`task.created`、`task.acked`、`task.dead_letter`、`task.cancelled`），请求头附带：
+控制面通过 Outbox 事务表以指数退避推送事件（`node.enrolled`、`node.reenrolled`、`node.revoked`、`node.uninstalled`、`task.created`、`task.acked`、`task.dead_letter`、`task.cancelled`），请求头附带：
 * `X-Romdal-Timestamp`：Unix 秒级时间戳
 * `X-Romdal-Event-ID`：事件唯一 ID
 * `X-Romdal-Event-Type`：事件类型
@@ -246,7 +246,7 @@ curl -sS -X POST https://control.example.com:8443/api/v1/tasks \
 ### 节点吊销与原地重注册
 
 一期采用单 Token 设计。若节点凭证怀疑泄露、需要下线或重新注册：
-1. **吊销 / 卸载**：调用 `POST /api/v1/nodes/{node_id}/revoke`（可选 `{"mode": "revoke"}` 仅清凭证保留环境，或 `{"mode": "uninstall"}` 彻底卸载），服务端立即封禁旧凭证；在目标机执行返回的命令即可完成本地清理并回调确认：
+1. **吊销与卸载**：调用 `POST /api/v1/nodes/{node_id}/revoke`，服务端立即封禁旧凭证并触发 `node.revoked`；在目标机执行返回的命令即可彻底卸载本地二进制、配置、策略与 `romdal` 用户，并回调触发 `node.uninstalled`：
    ```bash
    curl -fsSL "https://control.example.com:8443/bootstrap/v1/revoke.sh?token=<REVOKE_TOKEN>" | sudo bash
    ```

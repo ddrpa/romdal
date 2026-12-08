@@ -30,9 +30,8 @@ type controlConfig struct {
 	WebhookSecret       string        `yaml:"webhook_secret"`
 	TLSCertFile         string        `yaml:"tls_cert_file"`
 	TLSKeyFile          string        `yaml:"tls_key_file"`
-	PublicURL           string        `yaml:"public_url"`
-	InstallArtifactsDir string        `yaml:"install_artifacts_dir"`
-	AllowedSigners      string        `yaml:"allowed_signers"`
+	PublicURL          string `yaml:"public_url"`
+	AllowedSigners     string `yaml:"allowed_signers"`
 	AllowedSignersFile  string        `yaml:"allowed_signers_file"`
 	CACertPEM           string        `yaml:"ca_cert_pem"`
 	CACertFile          string        `yaml:"ca_cert_file"`
@@ -53,7 +52,6 @@ func main() {
 	tlsCert := flag.String("tls-cert", "", "TLS certificate PEM file")
 	tlsKey := flag.String("tls-key", "", "TLS private key PEM file")
 	publicURL := flag.String("public-url", "", "external base URL for bootstrap script links")
-	installArtifactsDir := flag.String("install-artifacts-dir", "", "fallback directory containing romdal-agent and romdal-helper binaries")
 	allowedSigners := flag.String("allowed-signers", "", "global OpenSSH allowed_signers content for release signature verification")
 	allowedSignersFile := flag.String("allowed-signers-file", "", "path to global OpenSSH allowed_signers file")
 	caCertFile := flag.String("ca-cert-file", "", "path to CA certificate PEM distributed to enrolled nodes")
@@ -67,9 +65,8 @@ func main() {
 		WebhookSecret:       *webhookSecret,
 		TLSCertFile:         *tlsCert,
 		TLSKeyFile:          *tlsKey,
-		PublicURL:           *publicURL,
-		InstallArtifactsDir: *installArtifactsDir,
-		AllowedSigners:      *allowedSigners,
+		PublicURL:          *publicURL,
+		AllowedSigners:     *allowedSigners,
 		AllowedSignersFile:  *allowedSignersFile,
 		CACertFile:          *caCertFile,
 	}
@@ -120,7 +117,6 @@ func main() {
 
 	bootstrapOpts := bootstrap.Options{
 		PublicURL:      cfg.PublicURL,
-		ArtifactsDir:   cfg.InstallArtifactsDir,
 		AllowedSigners: cfg.AllowedSigners,
 		CACertPEM:      cfg.CACertPEM,
 	}

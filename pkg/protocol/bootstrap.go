@@ -4,10 +4,9 @@ package protocol
 type BootstrapAction string
 
 const (
-	BootstrapActionInstall   BootstrapAction = "install"
-	BootstrapActionReenroll  BootstrapAction = "reenroll"
-	BootstrapActionRevoke    BootstrapAction = "revoke"
-	BootstrapActionUninstall BootstrapAction = "uninstall"
+	BootstrapActionInstall  BootstrapAction = "install"
+	BootstrapActionReenroll BootstrapAction = "reenroll"
+	BootstrapActionRevoke   BootstrapAction = "revoke"
 )
 
 // BootstrapConfig holds operator-supplied per-node initialization and policy configuration
@@ -80,9 +79,8 @@ func MergeBootstrapConfig(base, override BootstrapConfig) BootstrapConfig {
 	return out
 }
 
-// RevokeAckRequest is sent by revoke.sh / uninstall.sh after host cleanup completes.
+// RevokeAckRequest is sent by revoke.sh after host uninstall completes.
 type RevokeAckRequest struct {
 	BootstrapToken string `json:"bootstrap_token,omitempty"`
 	Hostname       string `json:"hostname,omitempty"`
-	Mode           string `json:"mode,omitempty"`
 }
