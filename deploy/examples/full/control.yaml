@@ -1,0 +1,40 @@
+# Römdal 控制面完整参考配置（覆盖 controlConfig 全部 13 个受支持字段）
+# 场景：控制面内置 TLS（:8443）+ 私有 CA 下发 + Outbox Webhook 推送 + OpenSSH 发版验签
+
+# 监听地址（默认 ":8443"）
+listen_addr: ":8443"
+
+# SQLite WAL 数据库路径（默认 "/var/lib/romdal-control/romdal.db"，父目录须已存在）
+db_path: "/var/lib/romdal-control/romdal.db"
+
+# 必填：北向管理 API Bearer 密钥（也可通过 --admin-key 或环境变量 ROMDAL_ADMIN_API_KEY 注入）
+admin_api_key: "replace-with-strong-random-api-key"
+
+# 可选：异步 Outbox Webhook 回调地址与 HMAC-SHA256 签名密钥（也可通过环境变量 ROMDAL_WEBHOOK_SECRET 注入）
+webhook_url: "https://console.example.com/api/romdal/webhook"
+webhook_secret: "replace-with-hmac-secret"
+
+# 控制面自身 TLS 证书与私钥：需成对配置；若控制面部署在 Nginx 等反向代理后方（由反代终结 TLS），需将两项同时留空
+tls_cert_file: "/etc/romdal-control/server.crt"
+tls_key_file: "/etc/romdal-control/server.key"
+
+# 对外可达的控制面根地址：用于生成一键安装脚本链接并写入节点 agent.yaml 的 control_url；
+# 若留空，则回退为请求的 Host 与 X-Forwarded-Proto（或 r.TLS）自动推断
+public_url: "https://control.example.com:8443"
+
+# 当 releases 表为空时，作为一键安装二进制包兜底目录（需包含 romdal-agent 与 romdal-helper）
+install_artifacts_dir: "/var/lib/romdal-control/artifacts"
+
+# 全局发版验签公钥列表（安装与重注册时自动下发至节点 /etc/romdal-helper/allowed_signers）
+# 支持文件形式（allowed_signers_file）或内联形式（allowed_signers）；内联非空时优先于文件
+allowed_signers_file: "/etc/romdal-control/allowed_signers"
+# allowed_signers: |
+#   romdal-release ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIReplaceWithRealPublicKey
+
+# 可选：自签或私有 CA 证书（配置后安装时自动下发至节点 /etc/romdal/ca.crt 并写入 agent.yaml 的 ca_cert_path）
+# 支持文件形式（ca_cert_file）或内联形式（ca_cert_pem）；内联非空时优先于文件；使用公网 CA 时两项均留空
+ca_cert_file: "/etc/romdal-control/ca.crt"
+# ca_cert_pem: |
+#   -----BEGIN CERTIFICATE-----
+#   ...
+#   -----END CERTIFICATE-----

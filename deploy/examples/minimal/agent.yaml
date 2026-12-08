@@ -1,0 +1,21 @@
+# Römdal Agent 最小可运行配置（由安装脚本自动生成，也可用于手动联调参考）
+# 前置 Nginx 使用公网受信任 CA 证书时，无需配置 ca_cert_path（默认使用系统根证书库）。
+# 其余字段均采用内置默认值：
+#   state_dir: /var/lib/romdal
+#   helper_bin_path: /usr/local/libexec/romdal-helper
+#   use_sudo: true
+#   cruise_interval: 1h
+#   cruise_jitter: 5m
+#   burst_ttl: 6h
+#   max_task_retries: 5
+#   task_timeout: 2m
+#   http_timeout: 30s
+#   debug_mode: false
+
+control_url: "https://control.example.com"
+# 显式声明允许的业务动作（sys.* 默认允许，无需在此声明）
+enabled_actions:
+  - cert.challenge.mount
+  - cert.deploy
+  - cert.rollback
+  - cert.challenge.cleanup

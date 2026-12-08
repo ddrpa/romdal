@@ -1,0 +1,20 @@
+# Römdal 控制面最小可运行配置（前置 Nginx 终结 TLS，控制面不配置 TLS 证书）
+#
+# 省略的可选字段均使用内置默认值：
+#   db_path: "/var/lib/romdal-control/romdal.db"
+#   tls_cert_file / tls_key_file: 留空（以明文 HTTP 监听，仅绑定本机回环地址）
+#   ca_cert_file / ca_cert_pem: 留空（Nginx 使用公网受信任 CA 时，节点直接复用系统根证书库）
+#   webhook_url / webhook_secret: 留空（关闭异步 Webhook 事件推送）
+#   allowed_signers / allowed_signers_file: 留空（暂不启用自更新 OpenSSH 验签公钥下发）
+
+# 仅监听本机回环，由同机 Nginx 反向代理对外提供 HTTPS
+listen_addr: "127.0.0.1:8080"
+
+# 必填：北向管理 API Bearer 密钥（也可通过 --admin-key 或环境变量 ROMDAL_ADMIN_API_KEY 注入）
+admin_api_key: "replace-with-strong-random-api-key"
+
+# 建议配置：对外可达的 HTTPS 根地址（用于生成一键安装脚本链接并写入节点 agent.yaml 的 control_url）
+public_url: "https://control.example.com"
+
+# 用于一键安装脚本下发 romdal-agent / romdal-helper 二进制的兜底目录（releases 表为空时生效）
+install_artifacts_dir: "/var/lib/romdal-control/artifacts"

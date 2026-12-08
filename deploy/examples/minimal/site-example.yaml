@@ -1,0 +1,11 @@
+# cert 模块最小站点策略示例（仅包含 challenge 挂载/清理与证书部署的必填字段）
+# 省略的可选字段默认值：
+#   file_mode: "0644"
+#   challenge_owner / cert_owner: 留空（保持执行属主，不执行 chown）
+# 部署后将在 <cert_dir> 下生成 versions/{1,2,current -> 2} 及根目录相对软链 fullchain.pem / privkey.pem
+cert:
+  - domains:
+      - "example.com"
+      - "www.example.com"
+    challenge_dir: "/var/www/example.com/.well-known/acme-challenge"
+    cert_dir: "/etc/nginx/ssl/example.com"

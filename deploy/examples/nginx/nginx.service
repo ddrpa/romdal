@@ -1,0 +1,25 @@
+[Unit]
+Description=Manually Compiled NGINX HTTP and Reverse Proxy Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=forking
+# NEVER place PIDFile under /tmp or /var/tmp because romdal-agent.service enables PrivateTmp=true.
+PIDFile=/usr/local/nginx/logs/nginx.pid
+LimitNOFILE=65535
+
+ExecStartPre=/usr/local/nginx/sbin/nginx -t
+ExecStart=/usr/local/nginx/sbin/nginx
+# Systemd 219 (CentOS 7) does NOT support multiple ExecReload= lines.
+# Chain -t and -s reload via /bin/sh -c so configuration errors synchronously fail systemctl reload nginx
+# and trigger downstream cert.rollback compensation.
+ExecReload=/bin/sh -c '/usr/local/nginx/sbin/nginx -t && /usr/local/nginx/sbin/nginx -s reload'
+ExecStop=/usr/local/nginx/sbin/nginx -s quit
+
+PrivateTmp=true
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

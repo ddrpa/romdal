@@ -1,0 +1,3 @@
+# Locked-down sudoers rule for romdal-agent -> romdal-helper (CentOS 7 sudo 1.8.23 compatible)
+Defaults:romdal !requiretty, env_reset, !setenv, secure_path="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+romdal ALL=(root) NOPASSWD: /usr/local/libexec/romdal-helper ""

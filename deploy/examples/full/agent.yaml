@@ -1,0 +1,45 @@
+# Römdal Agent 完整参考配置（覆盖 engine.Config 全部受支持字段）
+# 生产环境中该文件通常由控制面一键安装脚本自动生成；此文件便于查阅全量字段与手工联调。
+
+# 必填：控制面可达地址（默认强制 https://）
+control_url: "https://control.example.com:8443"
+
+# 可选：自定义 CA 根证书路径（PEM 格式）；注意设置后会“替换”而非追加操作系统默认根证书库。
+# 若控制面（或前置 Nginx）使用公网受信任 CA 证书，请留空或省略此项。
+ca_cert_path: "/etc/romdal/ca.crt"
+
+# 仅限开发/测试环境开启：设为 true 后允许 control_url 使用明文 http://（严禁在生产环境开启）
+debug_mode: false
+
+# 允许启用的业务动作白名单（sys.* 默认允许，无需在此声明）
+enabled_actions:
+  - cert.challenge.mount
+  - cert.deploy
+  - cert.rollback
+  - cert.challenge.cleanup
+  - nginx.reload
+
+# Agent 私有可写状态目录（默认值 "/var/lib/romdal"）
+state_dir: "/var/lib/romdal"
+
+# 特权执行器路径（默认值 "/usr/local/libexec/romdal-helper"）
+helper_bin_path: "/usr/local/libexec/romdal-helper"
+
+# 是否通过 sudo -n 调用 romdal-helper（默认值 true；仅在调试或同用户运行测试时可设为 false）
+use_sudo: true
+
+# 巡航模式轮询周期与随机抖动（默认值：1h / 5m）
+cruise_interval: 1h
+cruise_jitter: 5m
+
+# 爆发模式最长持续时间，超时后自动降级回巡航模式（默认值 6h）
+burst_ttl: 6h
+
+# 单任务最大重试次数（默认值 5）
+max_task_retries: 5
+
+# 单任务执行超时上限（默认值 2m）
+task_timeout: 2m
+
+# 出站控制面 HTTP 请求超时时间（默认值 30s）
+http_timeout: 30s

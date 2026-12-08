@@ -1,0 +1,23 @@
+# cert 模块完整站点本地策略示例（覆盖全部 source:"local" 字段）
+# 生产环境中通常通过控制面北向接口随 bootstrap/reenroll 下发至 /etc/romdal-helper/policies.d/<name>.yaml
+cert:
+  - # 必填：该站点证书覆盖的域名列表（支持多域名 SAN 与单级通配符如 "*.example.com"）
+    domains:
+      - "example.com"
+      - "www.example.com"
+    # 必填：ACME HTTP-01 验证文件目录（非符号链接真实目录）
+    challenge_dir: "/var/www/example.com/.well-known/acme-challenge"
+    # 可选：验证文件权限（八进制字符串，默认值 "0644"）
+    file_mode: "0644"
+    # 可选：验证文件属主属组（留空则不执行 chown）
+    challenge_owner: "root:nginx"
+    # 必填：版本化证书根目录（自动维护 <cert_dir>/versions/{1,2,current -> 2} 与根目录相对软链）
+    cert_dir: "/etc/nginx/ssl/example.com"
+    # 可选：证书、私钥及版本目录属主属组（留空则不执行 chown）
+    cert_owner: "root:nginx"
+
+  # 通配符站点示例（同一节点内不可重复声明同一归一化域名；精确域名优先于通配符回退）：
+  # - domains:
+  #     - "*.wild.example.com"
+  #   challenge_dir: "/var/www/wild.example.com/.well-known/acme-challenge"
+  #   cert_dir: "/etc/nginx/ssl/wild.example.com"

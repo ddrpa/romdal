@@ -1,0 +1,27 @@
+[Unit]
+Description=Römdal Zero-Trust Pull-Only Agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=romdal
+Group=romdal
+WorkingDirectory=/var/lib/romdal
+
+# Systemd 219 (CentOS 7) compatibility:
+# PermissionsStartOnly=true runs ExecStartPre as root while ExecStart runs as User=romdal.
+PermissionsStartOnly=true
+ExecStartPre=/usr/local/libexec/romdal-boot-guard.sh
+ExecStart=/usr/local/bin/romdal-agent
+
+# Explicitly omit TimeoutStartSec so Systemd queues subsequent timer ticks during long tasks.
+# Explicitly DO NOT set ProtectSystem=full (child processes spawned via sudo inherit the mount
+# namespace, which would make /etc and /usr read-only and break cert.deploy and sys.upgrade with EROFS).
+# Explicitly DO NOT set NoNewPrivileges=true (would block sudo).
+PrivateTmp=true
+# ProtectHome=true may be enabled ONLY if no managed webroot or certificate paths reside under /home.
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=romdal-agent
