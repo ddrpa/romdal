@@ -410,12 +410,44 @@ func TestCertChallengeCleanupOverlapAndPolicyRemoval(t *testing.T) {
 }
 
 func TestValidateFilenameBuiltInOnly(t *testing.T) {
-	for _, valid := range []string{"acmeToken_01", "12345678", strings.Repeat("a", 128)} {
+	validCases := []string{
+		"acmeToken_01",
+		"12345678",
+		"a",
+		"fileauth.txt",
+		"gsdv.txt",
+		"E2F3A4B5C6D7E8F90123456789ABCDEF.txt",
+		strings.Repeat("a", 128),
+		strings.Repeat("a", 124) + ".txt",
+	}
+	for _, valid := range validCases {
 		if err := ValidateFilename(valid); err != nil {
 			t.Fatalf("expected valid filename %q to pass, got %v", valid, err)
 		}
 	}
-	for _, invalid := range []string{"", ".", "..", "short", "index.html", ".htaccess", "../evil", "a/b", strings.Repeat("a", 129)} {
+	invalidCases := []string{
+		"",
+		".",
+		"..",
+		".txt",
+		"..txt",
+		".hidden.txt",
+		"foo..txt",
+		"foo.txt.txt",
+		"shell.php",
+		"shell.php.txt",
+		"index.html",
+		"xss.svg",
+		".htaccess",
+		"../evil",
+		"../fileauth.txt",
+		"a/b",
+		"a/fileauth.txt",
+		"fileauth.TXT",
+		strings.Repeat("a", 129),
+		strings.Repeat("a", 125) + ".txt",
+	}
+	for _, invalid := range invalidCases {
 		if err := ValidateFilename(invalid); err == nil {
 			t.Fatalf("expected invalid filename %q to be rejected", invalid)
 		}
@@ -441,6 +473,54 @@ func TestValidateFilenameBuiltInOnly(t *testing.T) {
 	})
 	if resp.OK || resp.ErrorCode != protocol.ErrInvalidFilename {
 		t.Fatalf("expected ERR_INVALID_FILENAME even when policy sets allowed_filename_regex, got %+v", resp)
+	}
+}
+
+func TestCertChallengeMountAndCleanupTxtExtension(t *testing.T) {
+	cfg, root := setupTestHelperConfig(t)
+
+	mountResp := callIPCWithTask(cfg, "task-txt-1", protocol.ActionCertChallengeMount, map[string]any{
+		"domain":     "site-a.example.com",
+		"file_name":  "fileauth.txt",
+		"token_body": "20261208000000abcdef",
+	})
+	if !mountResp.OK {
+		t.Fatalf("mount fileauth.txt failed: %+v", mountResp)
+	}
+
+	mountedPath := filepath.Join(root, "www", "acme", "fileauth.txt")
+	got, err := os.ReadFile(mountedPath)
+	if err != nil || string(got) != "20261208000000abcdef" {
+		t.Fatalf("mounted file mismatch: %v, %q", err, string(got))
+	}
+	ledgerPath := filepath.Join(cfg.ChallengesDir, "task-txt-1.json")
+	if lfi, err := os.Stat(ledgerPath); err != nil || lfi.Mode().Perm() != 0600 {
+		t.Fatalf("expected ledger file %s with mode 0600, err=%v", ledgerPath, err)
+	}
+
+	cleanResp := callIPC(cfg, protocol.ActionCertChallengeCleanup, map[string]any{
+		"mount_task_id": "task-txt-1",
+	})
+	if !cleanResp.OK {
+		t.Fatalf("cleanup fileauth.txt failed: %+v", cleanResp)
+	}
+	var cleanOut struct {
+		MountTaskID string `json:"mount_task_id"`
+		Domain      string `json:"domain"`
+		Path        string `json:"path"`
+		Removed     bool   `json:"removed"`
+	}
+	if err := json.Unmarshal(cleanResp.Data, &cleanOut); err != nil {
+		t.Fatal(err)
+	}
+	if cleanOut.MountTaskID != "task-txt-1" || cleanOut.Domain != "site-a.example.com" || cleanOut.Path != mountedPath || !cleanOut.Removed {
+		t.Fatalf("unexpected cleanup output: %+v", cleanOut)
+	}
+	if _, err := os.Stat(mountedPath); !os.IsNotExist(err) {
+		t.Fatalf("expected mounted fileauth.txt to be removed")
+	}
+	if _, err := os.Stat(ledgerPath); !os.IsNotExist(err) {
+		t.Fatalf("expected ledger file to be removed")
 	}
 }
 

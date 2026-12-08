@@ -34,6 +34,7 @@ const (
 	deployLockFileName      = ".deploy.lock"
 	challengesLockFileName  = ".challenges.lock"
 	maxChallengeRecordBytes = 64 << 10
+	maxChallengeFilenameLen = 128
 	nginxReloadTimeout      = 30 * time.Second
 )
 
@@ -46,7 +47,7 @@ type ChallengeMountRecord struct {
 	MountedAt    time.Time `json:"mounted_at"`
 }
 
-var challengeFilenameRegex = regexp.MustCompile(`^[a-zA-Z0-9_-]{8,128}$`)
+var challengeFilenameRegex = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}(\.txt)?$`)
 
 // ValidateFilename enforces strict path-traversal protection and built-in regex matching.
 func ValidateFilename(name string) error {
@@ -58,6 +59,9 @@ func ValidateFilename(name string) error {
 	}
 	if filepath.Base(name) != name {
 		return sdk.NewError(protocol.ErrInvalidFilename, "filename must be a bare base name")
+	}
+	if len(name) > maxChallengeFilenameLen {
+		return sdk.NewError(protocol.ErrInvalidFilename, fmt.Sprintf("filename %q exceeds max length %d", name, maxChallengeFilenameLen))
 	}
 	if !challengeFilenameRegex.MatchString(name) {
 		return sdk.NewError(protocol.ErrInvalidFilename, fmt.Sprintf("filename %q does not match allowed pattern", name))

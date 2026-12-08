@@ -58,7 +58,7 @@ flowchart TB
 | **控制面被攻陷 / 恶意参数注入** | 禁止通用 `exec-cmd`、`write-file`原语；业务参数采用 `source:"remote"` 与 `source:"local"` 正交隔离；`DisallowUnknownFields` + 无尾随 JSON 校验；夹带本地字段直接返回 `ERR_ILLEGAL_REMOTE_PARAM`；物理路径、属主与命令仅锚定于目标机本地只读策略 | `agent/pkg/sdk`、`romdal-agent`、`romdal-helper` |
 | **网络窃听、劫持或 HTTP 降级** | 生产模式强制 `https://` 连接控制面，拦截 HTTPS→HTTP 重定向降级与明文下载链接；`--debug` / `debug_mode: true` 仅限联调并在每次启动/注册输出 `WARN` 级 `INSECURE_HTTP` 审计日志 | `romdal-agent`、`romdal-control` |
 | **低权限 Agent 被控 / TOCTOU 调包** | `romdal-agent` 运行于专用无登录账号 `romdal`；通过 `sudo -n /usr/local/libexec/romdal-helper ""` 空参数锁定调用特权端，防止 `ps` 泄露参数；`sys.self_update` 将 `staging/` 中的清单、签名与归档包一次性全量读入内存后再验签解包 | `deploy/sudoers`、`romdal-helper` |
-| **路径穿越与符号链接（Symlink）攻击** | 文件名强制裸文件名校验且匹配 `^[a-zA-Z0-9_-]{8,128}$`；所有目录与文件操作结合 `O_NOFOLLOW`、`O_CREATE\|O_EXCL`、`Lstat` 及文件描述符级 `fchmod`/`fchown`/`fsync` + `rename`；私钥创建即指定 `0600` | `romdal-helper` |
+| **路径穿越与符号链接（Symlink）攻击** | 文件名强制裸文件名校验、总长 ≤ 128 字节且匹配 `^[a-zA-Z0-9_-]{1,128}(\.txt)?$`（仅允许无扩展名或单级小写 `.txt`）；所有目录与文件操作结合 `O_NOFOLLOW`、`O_CREATE\|O_EXCL`、`Lstat` 及文件描述符级 `fchmod`/`fchown`/`fsync` + `rename`；私钥创建即指定 `0600` | `romdal-helper` |
 | **证书重载失败导致业务中断** | `cert.deploy` 先校验 X.509 链、私钥匹配及叶证书 SAN 覆盖全量策略域名，再不可变写入 `versions/<N>` 并原子切换 `versions/current`；持有 `.deploy.lock` 期间无 Shell 执行 `/usr/bin/systemctl reload nginx`，失败即在锁内自动回滚 | `romdal-helper`（`cert_ops.go`） |
 | **自更新新版本启动即崩溃死锁** | 替换前对临时目录新二进制执行 `--self-check` 预检；Systemd `PermissionsStartOnly=true` + `ExecStartPre=/usr/local/libexec/romdal-boot-guard.sh` 在 `romdal-agent` 启动前以 `root` 检查 `pending_verify.json`，连续 3 次启动失败直接从 `rollback/` 恢复旧版 | `romdal-boot-guard.sh`、`romdal-helper` |
 | **敏感私钥与凭据滞留泄露** | 任务进入终态（`ACKED`/`DEAD_LETTER`/`CANCELLED`）时 `ScrubSensitiveParams` 自动将 `private_key_pem`、`node_token`、`bootstrap_token`、`existing_node_token` 替换为 `"[REDACTED]"`；审计日志 `sensitiveKeys` 二次脱敏；数据库仅存 `node_token` SHA-256 哈希 | `romdal-control`、`pkg/logging`、`pkg/protocol` |
@@ -227,7 +227,7 @@ romdal ALL=(root) NOPASSWD: /usr/local/libexec/romdal-helper ""
    * `romdal-agent` 仅将 `action`、`request_id`、`task_id` 与 `remote_params` 序列化为 JSON 写入 Stdin。`romdal-helper` 使用 `io.LimitReader` 限制输入上限（`2MB`），启用 `DisallowUnknownFields` 解码并检查无尾随 JSON 数据，随后以 `root` 身份独立读取本地只读策略完成二次装配。`romdal-helper` 严禁发起任何网络请求或读写控制面/Agent 状态文件。
 
 4. **领域深校验、防符号链接与原子落盘**（`agent/internal/helper`）：
-   * **文件名防路径穿越**：校验非空、非 `.` / `..`、`filepath.Base(name) == name`、不含 `/` / `\` / `\0`，且严格匹配内置正则 `^[a-zA-Z0-9_-]{8,128}$`（否则返回 `ERR_INVALID_FILENAME`）。
+   * **文件名防路径穿越**：校验非空、非 `.` / `..`、`filepath.Base(name) == name`、不含 `/` / `\` / `\0`、总长不超过 `128` 字节，且严格匹配内置正则 `^[a-zA-Z0-9_-]{1,128}(\.txt)?$`（允许可选小写 `.txt` 扩展名，拒绝点文件与双扩展名，否则返回 `ERR_INVALID_FILENAME`）。
    * **防符号链接与 fd 级权限控制**：落盘路径校验父目录及目标文件，使用 `O_NOFOLLOW`、`O_CREATE|O_EXCL`、`Lstat` 及文件描述符级 `fchmod`/`fchown`/`fsync` + `rename`；私钥临时文件在创建打开瞬间即指定 `0600` 权限，避免任何微秒级权限暴露。
    * **证书校验、版本化原子切换与重载回滚（`cert.deploy`）**：使用 `crypto/x509` 与 `crypto/tls.X509KeyPair` 解析证书链，验证证书合法性、公钥与私钥匹配（`ERR_CERT_KEY_MISMATCH`），且叶证书 `DNSNames` SAN 覆盖请求域名及策略声明的全部 `domains`（`ERR_CERT_DOMAIN_MISMATCH`）。通过 `<cert_dir>/.deploy.lock`（`flock`）串行化同站点并发部署；在 `<cert_dir>/versions/.staging-<pid>-<rand>`（`0700`）中以 `O_CREATE|O_EXCL|O_NOFOLLOW` 写入证书（`0644`）与私钥（`0600`）并设置属主后原子 `rename` 为不可变版本目录 `<cert_dir>/versions/<N>`；随后通过同目录临时软链 + 单次 `rename(2)` 原子切换 `versions/current -> <N>`，并在 `<cert_dir>/` 根目录维护静态相对软链（`fullchain.pem -> versions/current/fullchain.pem`、`privkey.pem -> versions/current/privkey.pem`）。保持 `.deploy.lock` 期间固定执行 `/usr/bin/systemctl reload nginx`（无 Shell，30s 超时）；若重载失败则在锁内自动将 `versions/current` 回退至上一版本（首次部署同步清理根目录软链）并删除失败版本目录 `versions/<N>`，返回 `ERR_NGINX_RELOAD_FAILED`。历史成功版本全部保留不自动清理。
    * **台账化安全清理（`cert.challenge.cleanup`）**：依据远端传入的 `mount_task_id` 在 `.challenges.lock` 互斥锁保护下读取 `/var/lib/romdal-helper/challenges/<mount_task_id>.json` 台账，确认无其他活跃挂载引用同一目标路径并 `Lstat` 确认目标为普通文件（拒绝符号链接与目录）后安全删除文件并核销台账。
@@ -338,7 +338,7 @@ flowchart TD
 1. **`cert.challenge.mount`**
    * `remote_params`：`domain`（`role:"lookup_key"`，非通配符）、`file_name`、`token_body`。
    * `local_policy`：`domains`、`challenge_dir`、`file_mode`、`challenge_owner`。
-   * **安全不变量**：校验文件名防穿越且匹配 `^[a-zA-Z0-9_-]{8,128}$`，在 `.challenges.lock` 锁内先写入 `/var/lib/romdal-helper/challenges/<task_id>.json` 台账，再通过 `O_NOFOLLOW` / `O_CREATE|O_EXCL` 原子写入验证文件至 `challenge_dir/file_name`（写入失败自动回滚台账）。
+   * **安全不变量**：校验文件名防穿越、总长 ≤ 128 字节且匹配 `^[a-zA-Z0-9_-]{1,128}(\.txt)?$`，在 `.challenges.lock` 锁内先写入 `/var/lib/romdal-helper/challenges/<task_id>.json` 台账，再通过 `O_NOFOLLOW` / `O_CREATE|O_EXCL` 原子写入验证文件至 `challenge_dir/file_name`（写入失败自动回滚台账）。
 
 2. **`cert.deploy`**
    * `remote_params`：`domain`（`role:"lookup_key"`）、`fullchain_pem`、`private_key_pem`。

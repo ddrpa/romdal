@@ -95,7 +95,7 @@ Römdal 的任务与命令分为 4 个层次：
 | 参数名 | 类型 | 来源 | 必填 | 说明 |
 | :--- | :--- | :--- | :--- | :--- |
 | `domain` | `string` | `source:"remote"` | 是 | 站点域名（`role:"lookup_key"`），自动归一化；不可为字面通配符 |
-| `file_name` | `string` | `source:"remote"` | 是 | 验证文件名；禁止空值、`.`、`..`、`/`、`\`、`\0`，必须为裸文件名且匹配内置正则 `^[a-zA-Z0-9_-]{8,128}$` |
+| `file_name` | `string` | `source:"remote"` | 是 | 验证文件名；禁止空值、`.`、`..`、`/`、`\`、`\0`，必须为裸文件名、总长 ≤ 128 字节且匹配内置正则 `^[a-zA-Z0-9_-]{1,128}(\.txt)?$`（允许可选小写 `.txt` 扩展名） |
 | `token_body` | `string` | `source:"remote"` | 是 | 验证文件内容 |
 | `domains` | `[]string` | `source:"local"` | 是 | 本地策略声明的站点域名列表（支持多域 SAN 与单级通配符） |
 | `challenge_dir` | `string` | `source:"local"` | 是 | 本地验证目录（必须为绝对路径的真实目录，不可为符号链接） |
@@ -104,7 +104,7 @@ Römdal 的任务与命令分为 4 个层次：
 
 * **执行操作**：
   1. `romdal-agent` 校验远端正交参数及域名格式后通过 IPC 交由 `romdal-helper` 执行。
-  2. `romdal-helper` 按 `domain`（精确优先、单级通配符回退）合并本地策略并校验 `file_name` 满足路径穿越防护及内置文件名正则 `^[a-zA-Z0-9_-]{8,128}$`（失败报 `ERR_INVALID_FILENAME`）。
+  2. `romdal-helper` 按 `domain`（精确优先、单级通配符回退）合并本地策略并校验 `file_name` 满足路径穿越防护、总长 ≤ 128 字节及内置文件名正则 `^[a-zA-Z0-9_-]{1,128}(\.txt)?$`（失败报 `ERR_INVALID_FILENAME`）。
   3. 校验 `challenge_dir` 为真实目录且目标路径非符号链接（否则报 `ERR_SYMLINK_REJECTED`）。
   4. **原子写入与台账登记**：在 `/var/lib/romdal-helper/challenges/.challenges.lock` 互斥锁保护下，先将挂载元数据（`task_id`、`domain`、`challenge_dir`、`file_name`、`mounted_at`）以 `0600` 原子写入 `/var/lib/romdal-helper/challenges/<task_id>.json`；随后在 `challenge_dir` 同目录下以 `O_CREATE|O_EXCL|O_NOFOLLOW` 和目标权限创建临时文件，写入 `token_body`、执行 `chmod`、`chown`、`fsync`，再次 `Lstat` 确认目标未变为符号链接后原子 `rename` 至目标文件并 `fsync` 目录（若写入验证文件失败则自动回滚删除台账文件）。
 * **返回输出**：`{"domain", "path", "bytes"}`
@@ -231,7 +231,7 @@ Römdal 的任务与命令分为 4 个层次：
 | :--- | :--- |
 | `ERR_ILLEGAL_REMOTE_PARAM` | 远端试图注入仅限本地策略的 `source:"local"` 字段 |
 | `ERR_POLICY_NOT_FOUND` | 未找到对应模块或 `domain` 的本地策略，或缺少必填本地字段 |
-| `ERR_INVALID_FILENAME` | 文件名包含路径分隔符/空字节/dot 段，或不符合内置文件名正则 `^[a-zA-Z0-9_-]{8,128}$` |
+| `ERR_INVALID_FILENAME` | 文件名包含路径分隔符/空字节/dot 段、超过 128 字节，或不符合内置文件名正则 `^[a-zA-Z0-9_-]{1,128}(\.txt)?$` |
 | `ERR_SYMLINK_REJECTED` | 目标目录或目标/暂存文件为符号链接或非常规文件 |
 | `ERR_CERT_KEY_MISMATCH` | X.509 证书链格式无效，或叶证书与私钥不匹配 |
 | `ERR_CERT_DOMAIN_MISMATCH` | X.509 叶证书 SAN 未覆盖请求域名或本地策略声明的全部 `domains` |
