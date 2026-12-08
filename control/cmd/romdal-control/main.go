@@ -142,6 +142,8 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	go sched.RunLivenessMonitor(ctx, time.Minute, logger)
+
 	if cfg.WebhookURL != "" {
 		wh := webhook.NewDispatcher(st, cfg.WebhookURL, cfg.WebhookSecret, logger)
 		go wh.Run(ctx)

@@ -544,7 +544,7 @@ func (s *Store) EnrollNode(ctx context.Context, req protocol.EnrollRequest) (str
 	return nodeID, nodeToken, nil
 }
 
-// AuthenticateNode verifies node_id and raw bearer token against ACTIVE nodes.
+// AuthenticateNode verifies node_id and raw bearer token against ACTIVE or INACTIVE nodes.
 func (s *Store) AuthenticateNode(ctx context.Context, nodeID, rawToken string) (*NodeRecord, error) {
 	var (
 		n        NodeRecord
@@ -562,7 +562,7 @@ func (s *Store) AuthenticateNode(ctx context.Context, nodeID, rawToken string) (
 		}
 		return nil, err
 	}
-	if n.Status != protocol.NodeStatusActive || n.TokenHash == "" {
+	if (n.Status != protocol.NodeStatusActive && n.Status != protocol.NodeStatusInactive) || n.TokenHash == "" {
 		return nil, ErrNodeRevoked
 	}
 	if n.TokenHash != HashToken(rawToken) {
@@ -640,6 +640,101 @@ func (s *Store) ListNodes(ctx context.Context) ([]NodeRecord, error) {
 		out = append(out, n)
 	}
 	return out, rows.Err()
+}
+
+// MarkInactiveNodes transitions ACTIVE nodes that have not polled within their
+// 2*(cruise_interval + cruise_jitter) window to INACTIVE and emits node.inactive outbox events.
+func (s *Store) MarkInactiveNodes(ctx context.Context, now time.Time) (int, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.QueryContext(ctx,
+		`SELECT node_id, hostname, config_json, last_seen_at, created_at
+		 FROM nodes WHERE status = ?`,
+		string(protocol.NodeStatusActive),
+	)
+	if err != nil {
+		return 0, err
+	}
+
+	type candidate struct {
+		nodeID    string
+		hostname  string
+		cfgStr    string
+		lastSeen  sql.NullTime
+		createdAt time.Time
+	}
+	var candidates []candidate
+	for rows.Next() {
+		var c candidate
+		if err := rows.Scan(&c.nodeID, &c.hostname, &c.cfgStr, &c.lastSeen, &c.createdAt); err != nil {
+			_ = rows.Close()
+			return 0, err
+		}
+		candidates = append(candidates, c)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return 0, err
+	}
+	_ = rows.Close()
+
+	marked := 0
+	for _, c := range candidates {
+		var cfg protocol.BootstrapConfig
+		if c.cfgStr != "" {
+			_ = json.Unmarshal([]byte(c.cfgStr), &cfg)
+		}
+		threshold := NodeInactiveAfter(cfg)
+		refTime := c.createdAt.UTC()
+		if c.lastSeen.Valid {
+			refTime = c.lastSeen.Time.UTC()
+		}
+		if now.Sub(refTime) < threshold {
+			continue
+		}
+
+		res, err := tx.ExecContext(ctx,
+			`UPDATE nodes SET status = ? WHERE node_id = ? AND status = ?`,
+			string(protocol.NodeStatusInactive), c.nodeID, string(protocol.NodeStatusActive),
+		)
+		if err != nil {
+			return 0, err
+		}
+		n, _ := res.RowsAffected()
+		if n != 1 {
+			continue
+		}
+		payload := map[string]any{
+			"node_id":     c.nodeID,
+			"hostname":    c.hostname,
+			"inactive_at": now,
+		}
+		if c.lastSeen.Valid {
+			payload["last_seen_at"] = c.lastSeen.Time.UTC()
+		}
+		if err := insertOutboxTx(ctx, tx, "node.inactive", payload, time.Now().UTC()); err != nil {
+			return 0, err
+		}
+		marked++
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return marked, nil
 }
 
 // RevokeNodeWithToken immediately revokes nodeID and issues a one-time revoke host uninstall token.
@@ -886,12 +981,32 @@ func (s *Store) PollNextTask(ctx context.Context, nodeID string, caps protocol.N
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	_, err = tx.ExecContext(ctx,
-		`UPDATE nodes SET capabilities_json = ?, current_mode = ?, agent_version = ?, hostname = ?, last_seen_at = ? WHERE node_id = ?`,
-		string(capsJSON), string(mode), caps.AgentVersion, caps.Hostname, now, nodeID,
+	var prevStatus string
+	if err := tx.QueryRowContext(ctx, `SELECT status FROM nodes WHERE node_id = ?`, nodeID).Scan(&prevStatus); err != nil {
+		return nil, "", err
+	}
+
+	updRes, err := tx.ExecContext(ctx,
+		`UPDATE nodes
+		 SET status = ?, capabilities_json = ?, current_mode = ?, agent_version = ?, hostname = ?, last_seen_at = ?
+		 WHERE node_id = ? AND status IN (?, ?)`,
+		string(protocol.NodeStatusActive), string(capsJSON), string(mode), caps.AgentVersion, caps.Hostname, now,
+		nodeID, string(protocol.NodeStatusActive), string(protocol.NodeStatusInactive),
 	)
 	if err != nil {
 		return nil, "", err
+	}
+	if prevStatus == string(protocol.NodeStatusInactive) {
+		if affected, _ := updRes.RowsAffected(); affected == 1 {
+			if err := insertOutboxTx(ctx, tx, "node.active", map[string]any{
+				"node_id":       nodeID,
+				"hostname":      caps.Hostname,
+				"agent_version": caps.AgentVersion,
+				"recovered_at":  now,
+			}, now); err != nil {
+				return nil, "", err
+			}
+		}
 	}
 
 	// Claim highest priority PENDING or hanging DISPATCHED task.

@@ -253,3 +253,91 @@ func TestNorthboundSubmitAndQueryTask(t *testing.T) {
 		t.Fatalf("unexpected GET task response: %+v", taskResp)
 	}
 }
+
+func TestNorthboundInactiveNodeRejected(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "romdal.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	tok, _, err := st.CreateBootstrapTokenWithSpec(ctx, store.CreateBootstrapTokenInput{
+		Action: protocol.BootstrapActionInstall,
+		Config: protocol.BootstrapConfig{
+			EnabledActions: []string{protocol.ActionCertDeploy},
+			Policies: map[string]any{
+				"site": map[string]any{"cert": []map[string]any{{"domains": []string{"www.example.com"}}}},
+			},
+		},
+		TTL: time.Minute,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodeID, _, err := st.EnrollNode(ctx, protocol.EnrollRequest{
+		BootstrapToken: tok,
+		Hostname:       "web-inactive",
+		Capabilities: protocol.NodeCapabilities{
+			EnabledActions: []string{protocol.ActionCertDeploy},
+			Resources:      map[string][]string{"cert": {"www.example.com"}},
+			AgentVersion:   "0.2.0",
+			CurrentMode:    protocol.ModeCruise,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if marked, err := st.MarkInactiveNodes(ctx, time.Now().UTC().Add(3*time.Hour)); err != nil || marked != 1 {
+		t.Fatalf("MarkInactiveNodes failed: marked=%d err=%v", marked, err)
+	}
+
+	h := NewHandler(st, scheduler.New(st), "secret-admin")
+	mux := http.NewServeMux()
+	h.RegisterRoutes(mux)
+
+	// 1. Domain discovery excludes INACTIVE node.
+	listReq := httptest.NewRequest(http.MethodGet, "/api/v1/nodes?domain=www.example.com", nil)
+	listReq.Header.Set("Authorization", "Bearer secret-admin")
+	listRec := httptest.NewRecorder()
+	mux.ServeHTTP(listRec, listReq)
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/nodes?domain=... failed: %d %s", listRec.Code, listRec.Body.String())
+	}
+	var listResp struct {
+		Nodes []store.NodeRecord `json:"nodes"`
+	}
+	_ = json.Unmarshal(listRec.Body.Bytes(), &listResp)
+	if len(listResp.Nodes) != 0 {
+		t.Fatalf("expected 0 active nodes for domain, got %+v", listResp.Nodes)
+	}
+
+	// 2. GET /api/v1/nodes/{node_id} shows INACTIVE status.
+	getReq := httptest.NewRequest(http.MethodGet, "/api/v1/nodes/"+nodeID, nil)
+	getReq.Header.Set("Authorization", "Bearer secret-admin")
+	getRec := httptest.NewRecorder()
+	mux.ServeHTTP(getRec, getReq)
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/nodes/{id} failed: %d %s", getRec.Code, getRec.Body.String())
+	}
+	var gotNode store.NodeRecord
+	_ = json.Unmarshal(getRec.Body.Bytes(), &gotNode)
+	if gotNode.Status != protocol.NodeStatusInactive {
+		t.Fatalf("expected INACTIVE status, got %s", gotNode.Status)
+	}
+
+	// 3. POST /api/v1/tasks returns 409 Conflict for INACTIVE node.
+	taskReq := httptest.NewRequest(http.MethodPost, "/api/v1/tasks", bytes.NewReader([]byte(`{
+		"node_id": "`+nodeID+`",
+		"task_type": "cert.deploy",
+		"remote_params": {"domain":"www.example.com","fullchain_pem":"c","private_key_pem":"k"}
+	}`)))
+	taskReq.Header.Set("Authorization", "Bearer secret-admin")
+	taskReq.Header.Set("Content-Type", "application/json")
+	taskRec := httptest.NewRecorder()
+	mux.ServeHTTP(taskRec, taskReq)
+	if taskRec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict for INACTIVE node, got %d %s", taskRec.Code, taskRec.Body.String())
+	}
+}

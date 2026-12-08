@@ -213,3 +213,43 @@ func TestSchedulerActionAllowlist(t *testing.T) {
 		t.Fatalf("expected ErrInvalidTask for removed cert.rollback, got %v", err)
 	}
 }
+
+func TestSchedulerRejectsInactiveNode(t *testing.T) {
+	sched, st, nodeID := setupTestScheduler(t)
+	ctx := context.Background()
+
+	marked, err := st.MarkInactiveNodes(ctx, time.Now().UTC().Add(3*time.Hour))
+	if err != nil || marked != 1 {
+		t.Fatalf("expected node marked inactive, got marked=%d err=%v", marked, err)
+	}
+
+	if _, err := sched.SubmitTask(ctx, SubmitTaskRequest{
+		NodeID:       nodeID,
+		TaskType:     protocol.ActionCertDeploy,
+		RemoteParams: json.RawMessage(`{"domain":"www.example.com","fullchain_pem":"c","private_key_pem":"k"}`),
+	}); !errors.Is(err, store.ErrNodeInactive) {
+		t.Fatalf("expected store.ErrNodeInactive on SubmitTask, got %v", err)
+	}
+
+	if _, err := sched.QueueModeChange(ctx, nodeID, protocol.ModeBurst); !errors.Is(err, store.ErrNodeInactive) {
+		t.Fatalf("expected store.ErrNodeInactive on QueueModeChange, got %v", err)
+	}
+
+	if _, _, err := sched.PollNextTask(ctx, nodeID, protocol.NodeCapabilities{
+		EnabledActions: []string{protocol.ActionCertChallengeMount, protocol.ActionCertDeploy, protocol.ActionCertChallengeCleanup},
+		Resources:      map[string][]string{"cert": {"www.example.com", "*.wild.example.com"}},
+		AgentVersion:   "0.2.0",
+		Hostname:       "web-01",
+		CurrentMode:    protocol.ModeCruise,
+	}); err != nil {
+		t.Fatalf("PollNextTask recovery failed: %v", err)
+	}
+
+	if _, err := sched.SubmitTask(ctx, SubmitTaskRequest{
+		NodeID:       nodeID,
+		TaskType:     protocol.ActionCertDeploy,
+		RemoteParams: json.RawMessage(`{"domain":"www.example.com","fullchain_pem":"c","private_key_pem":"k"}`),
+	}); err != nil {
+		t.Fatalf("expected SubmitTask to succeed after recovery, got %v", err)
+	}
+}

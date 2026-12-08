@@ -17,8 +17,9 @@ const (
 type NodeStatus string
 
 const (
-	NodeStatusActive  NodeStatus = "ACTIVE"
-	NodeStatusRevoked NodeStatus = "REVOKED"
+	NodeStatusActive   NodeStatus = "ACTIVE"
+	NodeStatusInactive NodeStatus = "INACTIVE"
+	NodeStatusRevoked  NodeStatus = "REVOKED"
 )
 
 // TaskStatus represents the state machine status of a task in romdal-control.

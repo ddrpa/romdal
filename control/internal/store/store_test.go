@@ -515,3 +515,110 @@ func TestStoreSubmitTaskGeneratesUniqueTaskIDs(t *testing.T) {
 		t.Fatalf("expected distinct task IDs for repeated submissions, got %q", task1.TaskID)
 	}
 }
+
+func TestStoreNodeInactiveAndRecovery(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "romdal.db")
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	enrollNode := func(hostname string, cfg protocol.BootstrapConfig) (string, string) {
+		tok, _, err := st.CreateBootstrapTokenWithSpec(ctx, CreateBootstrapTokenInput{
+			Action: protocol.BootstrapActionInstall,
+			Config: cfg,
+			TTL:    time.Minute,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		nodeID, nodeTok, err := st.EnrollNode(ctx, protocol.EnrollRequest{
+			BootstrapToken: tok,
+			Hostname:       hostname,
+			Capabilities:   protocol.NodeCapabilities{AgentVersion: "0.2.0", CurrentMode: protocol.ModeCruise},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return nodeID, nodeTok
+	}
+
+	defaultNode, _ := enrollNode("web-default", protocol.BootstrapConfig{})
+	customNode, customTok := enrollNode("web-custom", protocol.BootstrapConfig{
+		CruiseInterval: "10m",
+		CruiseJitter:   "2m",
+	})
+	revokedNode, _ := enrollNode("web-revoked", protocol.BootstrapConfig{
+		CruiseInterval: "10m",
+		CruiseJitter:   "2m",
+	})
+	if _, _, err := st.RevokeNodeWithToken(ctx, revokedNode, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. After 30m, only customNode (threshold 24m) becomes INACTIVE; defaultNode (2h10m) stays ACTIVE; revokedNode stays REVOKED.
+	checkAt := time.Now().UTC().Add(30 * time.Minute)
+	marked, err := st.MarkInactiveNodes(ctx, checkAt)
+	if err != nil {
+		t.Fatalf("MarkInactiveNodes failed: %v", err)
+	}
+	if marked != 1 {
+		t.Fatalf("expected 1 node marked inactive, got %d", marked)
+	}
+
+	gotCustom, err := st.GetNode(ctx, customNode)
+	if err != nil || gotCustom.Status != protocol.NodeStatusInactive {
+		t.Fatalf("expected customNode INACTIVE, got %+v err=%v", gotCustom, err)
+	}
+	gotDefault, err := st.GetNode(ctx, defaultNode)
+	if err != nil || gotDefault.Status != protocol.NodeStatusActive {
+		t.Fatalf("expected defaultNode ACTIVE, got %+v err=%v", gotDefault, err)
+	}
+	gotRevoked, err := st.GetNode(ctx, revokedNode)
+	if err != nil || gotRevoked.Status != protocol.NodeStatusRevoked {
+		t.Fatalf("expected revokedNode REVOKED, got %+v err=%v", gotRevoked, err)
+	}
+
+	// 2. AuthenticateNode still accepts INACTIVE node credentials.
+	if _, err := st.AuthenticateNode(ctx, customNode, customTok); err != nil {
+		t.Fatalf("expected INACTIVE node authentication to succeed, got %v", err)
+	}
+
+	// 3. Repeated sweep is idempotent (no duplicate marking).
+	markedAgain, err := st.MarkInactiveNodes(ctx, checkAt)
+	if err != nil || markedAgain != 0 {
+		t.Fatalf("expected 0 on repeated MarkInactiveNodes, got %d err=%v", markedAgain, err)
+	}
+
+	// 4. PollNextTask recovers customNode to ACTIVE and emits node.active outbox event.
+	if _, _, err := st.PollNextTask(ctx, customNode, protocol.NodeCapabilities{
+		AgentVersion: "0.2.0",
+		Hostname:     "web-custom",
+		CurrentMode:  protocol.ModeCruise,
+	}); err != nil {
+		t.Fatalf("PollNextTask recovery failed: %v", err)
+	}
+	gotRecovered, err := st.GetNode(ctx, customNode)
+	if err != nil || gotRecovered.Status != protocol.NodeStatusActive {
+		t.Fatalf("expected customNode ACTIVE after poll, got %+v err=%v", gotRecovered, err)
+	}
+
+	events, err := st.FetchPendingOutbox(ctx, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var inactiveCount, activeCount int
+	for _, ev := range events {
+		if ev.EventType == "node.inactive" && strings.Contains(ev.PayloadJSON, customNode) {
+			inactiveCount++
+		}
+		if ev.EventType == "node.active" && strings.Contains(ev.PayloadJSON, customNode) {
+			activeCount++
+		}
+	}
+	if inactiveCount != 1 || activeCount != 1 {
+		t.Fatalf("expected 1 node.inactive and 1 node.active for %s, got inactive=%d active=%d", customNode, inactiveCount, activeCount)
+	}
+}

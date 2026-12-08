@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"romdal/control/internal/store"
+	"romdal/pkg/logging"
 	"romdal/pkg/protocol"
 )
 
@@ -44,7 +46,11 @@ func (s *Scheduler) SubmitTask(ctx context.Context, req SubmitTaskRequest) (*sto
 	if err != nil {
 		return nil, err
 	}
-	if node.Status != protocol.NodeStatusActive {
+	switch node.Status {
+	case protocol.NodeStatusActive:
+	case protocol.NodeStatusInactive:
+		return nil, store.ErrNodeInactive
+	default:
 		return nil, store.ErrNodeRevoked
 	}
 
@@ -87,6 +93,43 @@ func (s *Scheduler) PollNextTask(ctx context.Context, nodeID string, caps protoc
 // AckTask delegates to the store to transition task state.
 func (s *Scheduler) AckTask(ctx context.Context, nodeID string, req protocol.AckRequest) error {
 	return s.store.AckTask(ctx, nodeID, req)
+}
+
+// RunLivenessMonitor periodically marks nodes that have exceeded their poll threshold as INACTIVE.
+func (s *Scheduler) RunLivenessMonitor(ctx context.Context, interval time.Duration, logger *logging.Logger) {
+	if interval <= 0 {
+		interval = time.Minute
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			marked, err := s.store.MarkInactiveNodes(ctx, time.Now().UTC())
+			if err != nil {
+				if ctx.Err() == nil && logger != nil {
+					logger.Log(logging.Entry{
+						Level:  logging.LevelError,
+						Action: "node.liveness",
+						Result: "FAILED",
+						Msg:    err.Error(),
+					})
+				}
+				continue
+			}
+			if marked > 0 && logger != nil {
+				logger.Log(logging.Entry{
+					Level:  logging.LevelInfo,
+					Action: "node.liveness",
+					Result: "MARKED_INACTIVE",
+					Msg:    fmt.Sprintf("marked %d node(s) inactive", marked),
+				})
+			}
+		}
+	}
 }
 
 func validateNodeCapability(node *store.NodeRecord, taskType string, remoteParams json.RawMessage) error {

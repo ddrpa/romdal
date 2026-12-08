@@ -228,7 +228,7 @@ func (h *Handler) handleNodeMode(w http.ResponseWriter, r *http.Request) {
 		status := http.StatusBadRequest
 		if errors.Is(err, store.ErrNotFound) {
 			status = http.StatusNotFound
-		} else if errors.Is(err, store.ErrNodeRevoked) {
+		} else if errors.Is(err, store.ErrNodeRevoked) || errors.Is(err, store.ErrNodeInactive) {
 			status = http.StatusConflict
 		}
 		writeError(w, status, err.Error())
@@ -249,7 +249,7 @@ func (h *Handler) handleSubmitTask(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case errors.Is(err, store.ErrNotFound):
 			status = http.StatusNotFound
-		case errors.Is(err, store.ErrNodeRevoked):
+		case errors.Is(err, store.ErrNodeRevoked) || errors.Is(err, store.ErrNodeInactive):
 			status = http.StatusConflict
 		case errors.Is(err, scheduler.ErrCapabilityDenied):
 			status = http.StatusUnprocessableEntity
