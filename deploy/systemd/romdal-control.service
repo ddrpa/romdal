@@ -1,0 +1,43 @@
+[Unit]
+Description=Römdal Control Plane Service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=romdal-control
+Group=romdal-control
+WorkingDirectory=/var/lib/romdal-control
+
+# Optional: inject ROMDAL_ADMIN_API_KEY / ROMDAL_WEBHOOK_SECRET from a root:romdal-control 0640 env file
+# instead of storing secrets directly in /etc/romdal-control/control.yaml.
+# EnvironmentFile=-/etc/romdal-control/env
+
+ExecStart=/usr/local/bin/romdal-control --config /etc/romdal-control/control.yaml
+
+# Graceful shutdown: romdal-control handles SIGTERM with a 10s HTTP drain + SQLite WAL close.
+KillSignal=SIGTERM
+TimeoutStopSec=15s
+
+Restart=on-failure
+RestartSec=5s
+LimitNOFILE=65535
+UMask=0077
+
+# Systemd 219 (CentOS 7) compatible hardening:
+# Unlike romdal-agent, romdal-control never invokes sudo and only writes SQLite WAL files under
+# /var/lib/romdal-control (and reads config under /etc/romdal-control and bundles under /var/lib/romdal-control/releases).
+# Avoid post-219 directives such as ProtectSystem=strict, ReadWritePaths=, DynamicUser=, StateDirectory=, LoadCredential=.
+# Note: ProtectHome=true means db_path and bundle_path must not reside under /home or /root.
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=full
+ProtectHome=true
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=romdal-control
+
+[Install]
+WantedBy=multi-user.target

@@ -121,6 +121,7 @@ romdal/
 ├── deploy/
 │   ├── assets.go                       # Go embed 嵌入部署资产（供控制面引导脚本渲染下发）
 │   ├── systemd/
+│   │   ├── romdal-control.service      # 控制面常驻服务单元（Systemd 219 兼容加固）
 │   │   ├── romdal-agent.service        # Systemd 219 兼容单元（PermissionsStartOnly=true，无 ProtectSystem=full）
 │   │   └── romdal-agent.timer          # 1 分钟基础脉冲定时器
 │   ├── sudoers/

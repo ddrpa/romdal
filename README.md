@@ -70,7 +70,7 @@ make release-bundle VERSION=0.2.0 SIGN_KEY=/path/to/release_ed25519
 
 ### 1. 启动控制面 (`romdal-control`)
 
-参考 [deploy/examples/minimal/control.yaml](./deploy/examples/minimal/control.yaml)（前置 Nginx 终结 TLS、控制面免 TLS 证书的最小配置，配套反代配置见 [nginx-control.conf](./deploy/examples/minimal/nginx-control.conf)）或 [deploy/examples/full/control.yaml](./deploy/examples/full/control.yaml)（完整参考配置）准备配置文件后启动（更多说明见 [deploy/examples/README.md](./deploy/examples/README.md)）：
+参考 [deploy/examples/minimal/control.yaml](./deploy/examples/minimal/control.yaml)（前置 Nginx 终结 TLS、控制面免 TLS 证书的最小配置，配套反代配置见 [nginx-control.conf](./deploy/examples/minimal/nginx-control.conf)）或 [deploy/examples/full/control.yaml](./deploy/examples/full/control.yaml)（完整参考配置）准备配置文件后启动（生产常驻部署可参考 [deploy/systemd/romdal-control.service](./deploy/systemd/romdal-control.service)，更多说明见 [deploy/examples/README.md](./deploy/examples/README.md)）：
 
 ```bash
 ./bin/romdal-control --config /etc/romdal-control/control.yaml

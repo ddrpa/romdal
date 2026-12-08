@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"gopkg.in/yaml.v3"
@@ -52,5 +53,58 @@ func TestDeployExampleControlConfigs(t *testing.T) {
 		AllowedSigners: fullCfg.AllowedSigners,
 	}); err != nil {
 		t.Fatalf("full bootstrap.ValidateOptions failed: %v", err)
+	}
+}
+
+func TestDeploySystemdControlService(t *testing.T) {
+	const relPath = "../../../deploy/systemd/romdal-control.service"
+	b, err := os.ReadFile(filepath.Clean(relPath))
+	if err != nil {
+		t.Fatalf("read %s: %v", relPath, err)
+	}
+
+	activeLines := make(map[string]struct{})
+	var activeList []string
+	for _, raw := range strings.Split(string(b), "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+			continue
+		}
+		activeLines[line] = struct{}{}
+		activeList = append(activeList, line)
+	}
+
+	required := []string{
+		"Type=simple",
+		"User=romdal-control",
+		"Group=romdal-control",
+		"WorkingDirectory=/var/lib/romdal-control",
+		"ExecStart=/usr/local/bin/romdal-control --config /etc/romdal-control/control.yaml",
+		"NoNewPrivileges=true",
+		"ProtectSystem=full",
+		"ProtectHome=true",
+		"PrivateTmp=true",
+		"PrivateDevices=true",
+		"UMask=0077",
+	}
+	for _, want := range required {
+		if _, ok := activeLines[want]; !ok {
+			t.Fatalf("romdal-control.service missing required directive %q", want)
+		}
+	}
+
+	forbiddenPrefixes := []string{
+		"ProtectSystem=strict",
+		"ReadWritePaths=",
+		"DynamicUser=",
+		"StateDirectory=",
+		"LoadCredential=",
+	}
+	for _, line := range activeList {
+		for _, prefix := range forbiddenPrefixes {
+			if strings.HasPrefix(line, prefix) {
+				t.Fatalf("romdal-control.service contains directive incompatible with Systemd 219: %q", line)
+			}
+		}
 	}
 }
