@@ -23,10 +23,7 @@ type CertDeployParams struct {
 	CertOwner     string   `json:"cert_owner" source:"local"`
 }
 
-// ChallengeCleanupParams defines the orthogonal parameters for cert.challenge.cleanup.
+// ChallengeCleanupParams defines the remote parameters for cert.challenge.cleanup.
 type ChallengeCleanupParams struct {
-	Domain               string   `json:"domain" source:"remote" role:"lookup_key" required:"true"`
-	FileName             string   `json:"file_name" source:"remote" required:"true"`
-	Domains              []string `json:"domains" source:"local" required:"true"`
-	ChallengeDir         string   `json:"challenge_dir" source:"local" required:"true"`
+	MountTaskID string `json:"mount_task_id" source:"remote" required:"true"`
 }

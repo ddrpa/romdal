@@ -46,12 +46,12 @@ func (m *Module) Actions() map[string]sdk.HandlerFunc {
 			return sdk.CallHelper(ctx, tctx, protocol.ActionCertDeploy, remoteParams)
 		},
 		protocol.ActionCertChallengeCleanup: func(ctx context.Context, tctx sdk.TaskContext, remoteParams json.RawMessage) (any, error) {
-			lookupKey, err := sdk.ValidateRemoteParams[ChallengeCleanupParams](remoteParams)
+			params, err := sdk.ParseRemoteParams[ChallengeCleanupParams](remoteParams)
 			if err != nil {
 				return nil, err
 			}
-			if err := validateCertActionDomain(lookupKey, false); err != nil {
-				return nil, err
+			if err := protocol.ValidateTaskID(params.MountTaskID); err != nil {
+				return nil, sdk.NewError(protocol.ErrInvalidRequest, err.Error())
 			}
 			return sdk.CallHelper(ctx, tctx, protocol.ActionCertChallengeCleanup, remoteParams)
 		},

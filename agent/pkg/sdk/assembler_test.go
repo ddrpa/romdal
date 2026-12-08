@@ -172,3 +172,28 @@ func TestCallHelper(t *testing.T) {
 		t.Fatalf("unexpected decoded output: %#v", out)
 	}
 }
+
+type remoteOnlyTestParams struct {
+	MountTaskID string `json:"mount_task_id" source:"remote" required:"true"`
+	LocalDir    string `json:"local_dir" source:"local"`
+}
+
+func TestParseRemoteParams(t *testing.T) {
+	p, err := ParseRemoteParams[remoteOnlyTestParams]([]byte(`{"mount_task_id":"task-123"}`))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if p.MountTaskID != "task-123" {
+		t.Fatalf("unexpected MountTaskID: %q", p.MountTaskID)
+	}
+
+	if _, err := ParseRemoteParams[remoteOnlyTestParams]([]byte(`{}`)); err == nil {
+		t.Fatal("expected error for missing required field")
+	}
+	if _, err := ParseRemoteParams[remoteOnlyTestParams]([]byte(`{"mount_task_id":"task-123","extra":"x"}`)); err == nil {
+		t.Fatal("expected error for unknown field")
+	}
+	if _, err := ParseRemoteParams[remoteOnlyTestParams]([]byte(`{"mount_task_id":"task-123","local_dir":"/etc"}`)); err == nil {
+		t.Fatal("expected error for local field injection")
+	}
+}

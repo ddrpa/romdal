@@ -299,6 +299,48 @@ burst_ttl: 1h
 		t.Fatalf("expected task status ACKED, got %s", gotTask.Status)
 	}
 
+	// 6b. Submit cert.challenge.cleanup referencing the mount task_id and verify it reaches ACKED.
+	cleanupPayload, _ := json.Marshal(map[string]any{
+		"node_id":   nodeID,
+		"task_type": protocol.ActionCertChallengeCleanup,
+		"remote_params": map[string]any{
+			"mount_task_id": taskOut.Task.TaskID,
+		},
+	})
+	cReq, _ := http.NewRequest(http.MethodPost, baseURL+"/api/v1/tasks", bytes.NewReader(cleanupPayload))
+	cReq.Header.Set("Authorization", "Bearer "+adminKey)
+	cReq.Header.Set("Content-Type", "application/json")
+	cResp, err := httpClient.Do(cReq)
+	if err != nil || cResp.StatusCode != http.StatusCreated {
+		t.Fatalf("submit cleanup task failed: err=%v resp=%+v", err, cResp)
+	}
+	var cleanupOut struct {
+		Task struct {
+			TaskID string `json:"task_id"`
+		} `json:"task"`
+	}
+	_ = json.NewDecoder(cResp.Body).Decode(&cleanupOut)
+	cResp.Body.Close()
+
+	if out, err := exec.Command(agentBin).CombinedOutput(); err != nil {
+		t.Fatalf("agent cleanup pulse failed: %v\n%s", err, string(out))
+	}
+
+	getCleanupReq, _ := http.NewRequest(http.MethodGet, baseURL+"/api/v1/tasks/"+cleanupOut.Task.TaskID, nil)
+	getCleanupReq.Header.Set("Authorization", "Bearer "+adminKey)
+	getCleanupResp, err := httpClient.Do(getCleanupReq)
+	if err != nil || getCleanupResp.StatusCode != http.StatusOK {
+		t.Fatalf("get cleanup task failed: err=%v resp=%+v", err, getCleanupResp)
+	}
+	var gotCleanupTask struct {
+		Status protocol.TaskStatus `json:"status"`
+	}
+	_ = json.NewDecoder(getCleanupResp.Body).Decode(&gotCleanupTask)
+	getCleanupResp.Body.Close()
+	if gotCleanupTask.Status != protocol.TaskStatusAcked {
+		t.Fatalf("expected cleanup task status ACKED, got %s", gotCleanupTask.Status)
+	}
+
 	// 7. Wait briefly for webhook dispatcher (runs every 2s) and verify signed events arrived.
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {

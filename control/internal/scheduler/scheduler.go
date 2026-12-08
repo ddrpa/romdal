@@ -1,10 +1,12 @@
 package scheduler
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"time"
 
@@ -54,7 +56,7 @@ func (s *Scheduler) SubmitTask(ctx context.Context, req SubmitTaskRequest) (*sto
 		return nil, store.ErrNodeRevoked
 	}
 
-	if err := validateNodeCapability(node, req.TaskType, req.RemoteParams); err != nil {
+	if err := s.validateTaskSubmission(ctx, node, req); err != nil {
 		return nil, err
 	}
 
@@ -132,7 +134,9 @@ func (s *Scheduler) RunLivenessMonitor(ctx context.Context, interval time.Durati
 	}
 }
 
-func validateNodeCapability(node *store.NodeRecord, taskType string, remoteParams json.RawMessage) error {
+func (s *Scheduler) validateTaskSubmission(ctx context.Context, node *store.NodeRecord, req SubmitTaskRequest) error {
+	taskType := req.TaskType
+	remoteParams := req.RemoteParams
 	if protocol.IsSysAction(taskType) {
 		return nil
 	}
@@ -145,7 +149,40 @@ func validateNodeCapability(node *store.NodeRecord, taskType string, remoteParam
 	switch module {
 	case "cert":
 		switch taskType {
-		case protocol.ActionCertChallengeMount, protocol.ActionCertDeploy, protocol.ActionCertChallengeCleanup:
+		case protocol.ActionCertChallengeCleanup:
+			if len(bytes.TrimSpace(remoteParams)) == 0 {
+				return fmt.Errorf("%w: cert.challenge.cleanup requires remote_params JSON object", ErrInvalidTask)
+			}
+			var p struct {
+				MountTaskID string `json:"mount_task_id"`
+			}
+			dec := json.NewDecoder(bytes.NewReader(remoteParams))
+			dec.DisallowUnknownFields()
+			if err := dec.Decode(&p); err != nil {
+				return fmt.Errorf("%w: invalid cert.challenge.cleanup remote_params: %v", ErrInvalidTask, err)
+			}
+			var trailing any
+			if err := dec.Decode(&trailing); err != io.EOF {
+				return fmt.Errorf("%w: invalid cert.challenge.cleanup remote_params: trailing data", ErrInvalidTask)
+			}
+			if err := protocol.ValidateTaskID(p.MountTaskID); err != nil {
+				return fmt.Errorf("%w: invalid remote_params.mount_task_id: %v", ErrInvalidTask, err)
+			}
+			mountTask, err := s.store.GetTask(ctx, p.MountTaskID)
+			if err != nil {
+				if errors.Is(err, store.ErrNotFound) {
+					return fmt.Errorf("%w: referenced mount_task_id %q not found", ErrInvalidTask, p.MountTaskID)
+				}
+				return err
+			}
+			if mountTask.TaskType != protocol.ActionCertChallengeMount {
+				return fmt.Errorf("%w: referenced task %q has type %q, expected %s", ErrInvalidTask, p.MountTaskID, mountTask.TaskType, protocol.ActionCertChallengeMount)
+			}
+			if mountTask.NodeID != req.NodeID {
+				return fmt.Errorf("%w: referenced mount_task_id %q belongs to a different node", ErrInvalidTask, p.MountTaskID)
+			}
+			return nil
+		case protocol.ActionCertChallengeMount, protocol.ActionCertDeploy:
 		default:
 			return fmt.Errorf("%w: unknown cert task_type %q", ErrInvalidTask, taskType)
 		}
@@ -158,7 +195,7 @@ func validateNodeCapability(node *store.NodeRecord, taskType string, remoteParam
 		if err != nil {
 			return fmt.Errorf("%w: invalid remote_params.domain: %v", ErrInvalidTask, err)
 		}
-		if (taskType == protocol.ActionCertChallengeMount || taskType == protocol.ActionCertChallengeCleanup) && protocol.IsWildcardDomain(normDomain) {
+		if taskType == protocol.ActionCertChallengeMount && protocol.IsWildcardDomain(normDomain) {
 			return fmt.Errorf("%w: wildcard domain is not allowed for %s", ErrInvalidTask, taskType)
 		}
 		if matched, _ := protocol.MatchDomainInList(normDomain, node.Capabilities.Resources["cert"]); matched == "" {

@@ -158,6 +158,12 @@ func ValidateRemoteParams[P any](rawJSON []byte) (string, error) {
 	return lookupKey, err
 }
 
+// ParseRemoteParams strictly parses remote_params JSON into struct P using orthogonal source tags.
+func ParseRemoteParams[P any](rawJSON []byte) (*P, error) {
+	p, _, err := parseRemote[P](rawJSON)
+	return p, err
+}
+
 // Assemble performs zero-trust orthogonal parameter assembly for romdal-helper:
 // 1. Strictly parses remote JSON (rejecting any source:"local" fields or unknown fields).
 // 2. Extracts the role:"lookup_key" value.

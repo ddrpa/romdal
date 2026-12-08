@@ -253,3 +253,96 @@ func TestSchedulerRejectsInactiveNode(t *testing.T) {
 		t.Fatalf("expected SubmitTask to succeed after recovery, got %v", err)
 	}
 }
+
+func TestSchedulerChallengeCleanupValidation(t *testing.T) {
+	sched, st, nodeA := setupTestScheduler(t)
+	ctx := context.Background()
+
+	// Enroll a second node B and a third node C without cert.challenge.cleanup enabled.
+	tokB, _, _ := st.CreateBootstrapToken(ctx, nil, time.Minute)
+	nodeB, _, _ := st.EnrollNode(ctx, protocol.EnrollRequest{
+		BootstrapToken: tokB,
+		Hostname:       "web-02",
+		Capabilities: protocol.NodeCapabilities{
+			EnabledActions: []string{protocol.ActionCertChallengeMount, protocol.ActionCertChallengeCleanup},
+			Resources:      map[string][]string{"cert": {"www.example.com"}},
+			CurrentMode:    protocol.ModeCruise,
+		},
+	})
+	tokC, _, _ := st.CreateBootstrapToken(ctx, nil, time.Minute)
+	nodeC, _, _ := st.EnrollNode(ctx, protocol.EnrollRequest{
+		BootstrapToken: tokC,
+		Hostname:       "web-03",
+		Capabilities: protocol.NodeCapabilities{
+			EnabledActions: []string{protocol.ActionCertChallengeMount},
+			Resources:      map[string][]string{"cert": {"www.example.com"}},
+			CurrentMode:    protocol.ModeCruise,
+		},
+	})
+
+	mountTask, err := sched.SubmitTask(ctx, SubmitTaskRequest{
+		NodeID:       nodeA,
+		TaskType:     protocol.ActionCertChallengeMount,
+		RemoteParams: json.RawMessage(`{"domain":"www.example.com","file_name":"tok12345","token_body":"abc"}`),
+	})
+	if err != nil {
+		t.Fatalf("submit mount failed: %v", err)
+	}
+	deployTask, err := sched.SubmitTask(ctx, SubmitTaskRequest{
+		NodeID:       nodeA,
+		TaskType:     protocol.ActionCertDeploy,
+		RemoteParams: json.RawMessage(`{"domain":"www.example.com","fullchain_pem":"c","private_key_pem":"k"}`),
+	})
+	if err != nil {
+		t.Fatalf("submit deploy failed: %v", err)
+	}
+	mountTaskC, err := sched.SubmitTask(ctx, SubmitTaskRequest{
+		NodeID:       nodeC,
+		TaskType:     protocol.ActionCertChallengeMount,
+		RemoteParams: json.RawMessage(`{"domain":"www.example.com","file_name":"tok12345","token_body":"abc"}`),
+	})
+	if err != nil {
+		t.Fatalf("submit mount on nodeC failed: %v", err)
+	}
+
+	// 1. Valid cleanup referencing mountTask on nodeA succeeds.
+	if _, err := sched.SubmitTask(ctx, SubmitTaskRequest{
+		NodeID:       nodeA,
+		TaskType:     protocol.ActionCertChallengeCleanup,
+		RemoteParams: json.RawMessage(`{"mount_task_id":"` + mountTask.TaskID + `"}`),
+	}); err != nil {
+		t.Fatalf("expected valid cert.challenge.cleanup to succeed, got %v", err)
+	}
+
+	// 2. Reject unknown mount_task_id, non-mount task, cross-node mount_task_id, legacy params, invalid ID.
+	invalidCases := []struct {
+		name   string
+		nodeID string
+		params string
+	}{
+		{"unknown_task", nodeA, `{"mount_task_id":"task-does-not-exist"}`},
+		{"wrong_task_type", nodeA, `{"mount_task_id":"` + deployTask.TaskID + `"}`},
+		{"cross_node", nodeB, `{"mount_task_id":"` + mountTask.TaskID + `"}`},
+		{"legacy_params", nodeA, `{"domain":"www.example.com","file_name":"tok12345"}`},
+		{"traversal_id", nodeA, `{"mount_task_id":"../evil"}`},
+		{"empty_params", nodeA, `{}`},
+	}
+	for _, tc := range invalidCases {
+		if _, err := sched.SubmitTask(ctx, SubmitTaskRequest{
+			NodeID:       tc.nodeID,
+			TaskType:     protocol.ActionCertChallengeCleanup,
+			RemoteParams: json.RawMessage(tc.params),
+		}); !errors.Is(err, ErrInvalidTask) {
+			t.Fatalf("%s: expected ErrInvalidTask, got %v", tc.name, err)
+		}
+	}
+
+	// 3. Node without cert.challenge.cleanup enabled returns ErrCapabilityDenied.
+	if _, err := sched.SubmitTask(ctx, SubmitTaskRequest{
+		NodeID:       nodeC,
+		TaskType:     protocol.ActionCertChallengeCleanup,
+		RemoteParams: json.RawMessage(`{"mount_task_id":"` + mountTaskC.TaskID + `"}`),
+	}); !errors.Is(err, ErrCapabilityDenied) {
+		t.Fatalf("expected ErrCapabilityDenied for disabled cert.challenge.cleanup, got %v", err)
+	}
+}

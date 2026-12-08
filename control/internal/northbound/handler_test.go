@@ -200,7 +200,7 @@ func TestNorthboundSubmitAndQueryTask(t *testing.T) {
 		BootstrapToken: tok,
 		Hostname:       "web-nb",
 		Capabilities: protocol.NodeCapabilities{
-			EnabledActions: []string{protocol.ActionCertDeploy},
+			EnabledActions: []string{protocol.ActionCertChallengeMount, protocol.ActionCertDeploy, protocol.ActionCertChallengeCleanup},
 			Resources:      map[string][]string{"cert": {"www.example.com"}},
 			CurrentMode:    protocol.ModeCruise,
 		},
@@ -251,6 +251,53 @@ func TestNorthboundSubmitAndQueryTask(t *testing.T) {
 	}
 	if taskResp.TaskID != submitResp.Task.TaskID || taskResp.Status != protocol.TaskStatusPending {
 		t.Fatalf("unexpected GET task response: %+v", taskResp)
+	}
+
+	// Submit cert.challenge.mount then cert.challenge.cleanup referencing its task_id.
+	mountBody := `{
+		"node_id": "` + nodeID + `",
+		"task_type": "cert.challenge.mount",
+		"remote_params": {"domain":"www.example.com","file_name":"tok12345","token_body":"abc"}
+	}`
+	mReq := httptest.NewRequest(http.MethodPost, "/api/v1/tasks", bytes.NewReader([]byte(mountBody)))
+	mReq.Header.Set("Authorization", "Bearer secret-admin")
+	mReq.Header.Set("Content-Type", "application/json")
+	mRec := httptest.NewRecorder()
+	mux.ServeHTTP(mRec, mReq)
+	if mRec.Code != http.StatusCreated {
+		t.Fatalf("POST mount failed: %d %s", mRec.Code, mRec.Body.String())
+	}
+	var mountResp struct {
+		Task store.TaskRecord `json:"task"`
+	}
+	_ = json.Unmarshal(mRec.Body.Bytes(), &mountResp)
+
+	cleanBody := `{
+		"node_id": "` + nodeID + `",
+		"task_type": "cert.challenge.cleanup",
+		"remote_params": {"mount_task_id":"` + mountResp.Task.TaskID + `"}
+	}`
+	cReq := httptest.NewRequest(http.MethodPost, "/api/v1/tasks", bytes.NewReader([]byte(cleanBody)))
+	cReq.Header.Set("Authorization", "Bearer secret-admin")
+	cReq.Header.Set("Content-Type", "application/json")
+	cRec := httptest.NewRecorder()
+	mux.ServeHTTP(cRec, cReq)
+	if cRec.Code != http.StatusCreated {
+		t.Fatalf("POST cleanup failed: %d %s", cRec.Code, cRec.Body.String())
+	}
+
+	badCleanBody := `{
+		"node_id": "` + nodeID + `",
+		"task_type": "cert.challenge.cleanup",
+		"remote_params": {"mount_task_id":"task-missing"}
+	}`
+	bcReq := httptest.NewRequest(http.MethodPost, "/api/v1/tasks", bytes.NewReader([]byte(badCleanBody)))
+	bcReq.Header.Set("Authorization", "Bearer secret-admin")
+	bcReq.Header.Set("Content-Type", "application/json")
+	bcRec := httptest.NewRecorder()
+	mux.ServeHTTP(bcRec, bcReq)
+	if bcRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 Bad Request for unknown mount_task_id, got %d %s", bcRec.Code, bcRec.Body.String())
 	}
 }
 

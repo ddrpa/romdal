@@ -1,9 +1,34 @@
 package protocol
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"fmt"
+	"path/filepath"
+	"regexp"
+	"strings"
+)
 
 // MaxIPCRequestBytes is the maximum Stdin JSON payload accepted by romdal-helper (2MB).
 const MaxIPCRequestBytes = 2 << 20
+
+var taskIDRegex = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
+
+// ValidateTaskID enforces strict path-traversal protection and safe character matching for task IDs.
+func ValidateTaskID(id string) error {
+	if id == "" || id == "." || id == ".." {
+		return fmt.Errorf("task_id must not be empty or dot segment")
+	}
+	if strings.ContainsRune(id, '/') || strings.ContainsRune(id, '\\') || strings.ContainsRune(id, 0) {
+		return fmt.Errorf("task_id contains illegal path separator or NUL")
+	}
+	if filepath.Base(id) != id {
+		return fmt.Errorf("task_id must be a bare identifier")
+	}
+	if !taskIDRegex.MatchString(id) {
+		return fmt.Errorf("task_id %q does not match allowed pattern", id)
+	}
+	return nil
+}
 
 // Built-in IPC actions between romdal-agent and romdal-helper.
 const (

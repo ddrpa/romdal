@@ -17,12 +17,13 @@ import (
 	"romdal/pkg/protocol"
 )
 
-// Default production paths for romdal-helper per plan.md Section 3.
+// Default production paths for romdal-helper per DESIGN.md Section 3.
 const (
 	DefaultPoliciesDir        = "/etc/romdal-helper/policies.d"
 	DefaultAllowedSignersPath = "/etc/romdal-helper/allowed_signers"
 	DefaultRollbackDir        = "/var/lib/romdal-helper/rollback"
 	DefaultPendingVerifyPath  = "/var/lib/romdal-helper/pending_verify.json"
+	DefaultChallengesDir      = "/var/lib/romdal-helper/challenges"
 	DefaultStagingDir         = "/var/lib/romdal/staging"
 	DefaultAgentBinPath       = "/usr/local/bin/romdal-agent"
 	DefaultHelperBinPath      = "/usr/local/libexec/romdal-helper"
@@ -34,6 +35,7 @@ type Config struct {
 	AllowedSignersPath string
 	RollbackDir        string
 	PendingVerifyPath  string
+	ChallengesDir      string
 	StagingDir         string
 	AgentBinPath       string
 	HelperBinPath      string
@@ -54,6 +56,7 @@ func DefaultConfig() Config {
 		AllowedSignersPath: DefaultAllowedSignersPath,
 		RollbackDir:        DefaultRollbackDir,
 		PendingVerifyPath:  DefaultPendingVerifyPath,
+		ChallengesDir:      DefaultChallengesDir,
 		StagingDir:         DefaultStagingDir,
 		AgentBinPath:       DefaultAgentBinPath,
 		HelperBinPath:      DefaultHelperBinPath,
@@ -78,6 +81,9 @@ func (c *Config) normalize() {
 	}
 	if c.PendingVerifyPath == "" {
 		c.PendingVerifyPath = DefaultPendingVerifyPath
+	}
+	if c.ChallengesDir == "" {
+		c.ChallengesDir = DefaultChallengesDir
 	}
 	if c.StagingDir == "" {
 		c.StagingDir = DefaultStagingDir

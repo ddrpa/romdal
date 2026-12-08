@@ -67,6 +67,7 @@ func setupTestHelperConfig(t *testing.T) (Config, string) {
 		AllowedSignersPath: filepath.Join(root, "allowed_signers"),
 		RollbackDir:        rollbackDir,
 		PendingVerifyPath:  filepath.Join(root, "pending_verify.json"),
+		ChallengesDir:      filepath.Join(root, "challenges"),
 		StagingDir:         stagingDir,
 		AgentBinPath:       agentBin,
 		HelperBinPath:      helperBin,
@@ -137,14 +138,18 @@ func generateTestCertCNOnly(t *testing.T, cn string) (string, string) {
 }
 
 func callIPC(cfg Config, action string, params any) protocol.IPCResponse {
+	return callIPCWithTask(cfg, "task-1", action, params)
+}
+
+func callIPCWithTask(cfg Config, taskID, action string, params any) protocol.IPCResponse {
 	var rawParams json.RawMessage
 	if params != nil {
 		b, _ := json.Marshal(params)
 		rawParams = b
 	}
 	reqBytes, _ := json.Marshal(protocol.IPCRequest{
-		RequestID:    "req-1",
-		TaskID:       "task-1",
+		RequestID:    "req-" + taskID,
+		TaskID:       taskID,
 		Action:       action,
 		RemoteParams: rawParams,
 	})
@@ -207,7 +212,7 @@ func TestCapabilitiesAndCertMountCleanup(t *testing.T) {
 		mountOwners = append(mountOwners, owner)
 		return nil
 	}
-	mountResp := callIPC(cfgMount, protocol.ActionCertChallengeMount, map[string]any{
+	mountResp := callIPCWithTask(cfgMount, "task-mount-1", protocol.ActionCertChallengeMount, map[string]any{
 		"domain":     "SITE-A.EXAMPLE.COM.",
 		"file_name":  "acmeToken_01",
 		"token_body": "key-auth-value",
@@ -223,30 +228,184 @@ func TestCapabilitiesAndCertMountCleanup(t *testing.T) {
 	if err != nil || string(got) != "key-auth-value" {
 		t.Fatalf("mounted file mismatch: %v, %q", err, string(got))
 	}
+	ledgerPath := filepath.Join(cfgMount.ChallengesDir, "task-mount-1.json")
+	if lfi, err := os.Stat(ledgerPath); err != nil || lfi.Mode().Perm() != 0600 {
+		t.Fatalf("expected ledger file %s with mode 0600, err=%v", ledgerPath, err)
+	}
 
-	// 5. Reject symlink on cleanup.
+	// 4b. Reject legacy domain+file_name and traversal mount_task_id on cleanup.
+	legacyCleanup := callIPC(cfg, protocol.ActionCertChallengeCleanup, map[string]any{
+		"domain":    "site-a.example.com",
+		"file_name": "acmeToken_01",
+	})
+	if legacyCleanup.OK || legacyCleanup.ErrorCode != protocol.ErrInvalidRequest {
+		t.Fatalf("expected ERR_INVALID_REQUEST for legacy cleanup params, got %+v", legacyCleanup)
+	}
+	travCleanup := callIPC(cfg, protocol.ActionCertChallengeCleanup, map[string]any{
+		"mount_task_id": "../evil",
+	})
+	if travCleanup.OK || travCleanup.ErrorCode != protocol.ErrInvalidRequest {
+		t.Fatalf("expected ERR_INVALID_REQUEST for traversal mount_task_id, got %+v", travCleanup)
+	}
+
+	// 4c. Unknown mount_task_id is idempotent and does not touch existing files.
+	unknownCleanup := callIPC(cfg, protocol.ActionCertChallengeCleanup, map[string]any{
+		"mount_task_id": "task-unknown-999",
+	})
+	if !unknownCleanup.OK {
+		t.Fatalf("expected unknown mount_task_id cleanup to succeed idempotently, got %+v", unknownCleanup)
+	}
+	var unknownOut struct {
+		MountTaskID string `json:"mount_task_id"`
+		Removed     bool   `json:"removed"`
+	}
+	_ = json.Unmarshal(unknownCleanup.Data, &unknownOut)
+	if unknownOut.MountTaskID != "task-unknown-999" || unknownOut.Removed {
+		t.Fatalf("unexpected unknown cleanup output: %+v", unknownOut)
+	}
+	if _, err := os.Stat(mountedPath); err != nil {
+		t.Fatalf("unknown cleanup must not remove mountedPath: %v", err)
+	}
+
+	// 5. Reject symlink on cleanup and preserve ledger record.
+	symMount := callIPCWithTask(cfg, "task-sym-1", protocol.ActionCertChallengeMount, map[string]any{
+		"domain":     "site-a.example.com",
+		"file_name":  "symlink_01",
+		"token_body": "temp",
+	})
+	if !symMount.OK {
+		t.Fatalf("mount for symlink test failed: %+v", symMount)
+	}
 	symPath := filepath.Join(root, "www", "acme", "symlink_01")
+	_ = os.Remove(symPath)
 	if err := os.Symlink("/etc/passwd", symPath); err != nil {
 		t.Fatal(err)
 	}
 	symCleanup := callIPC(cfg, protocol.ActionCertChallengeCleanup, map[string]any{
-		"domain":    "site-a.example.com",
-		"file_name": "symlink_01",
+		"mount_task_id": "task-sym-1",
 	})
 	if symCleanup.OK || symCleanup.ErrorCode != protocol.ErrSymlinkRejected {
 		t.Fatalf("expected ERR_SYMLINK_REJECTED, got %+v", symCleanup)
 	}
+	if _, err := os.Stat(filepath.Join(cfg.ChallengesDir, "task-sym-1.json")); err != nil {
+		t.Fatalf("expected task-sym-1.json ledger to be preserved on symlink rejection: %v", err)
+	}
+	_ = os.Remove(symPath)
+	_ = os.Remove(filepath.Join(cfg.ChallengesDir, "task-sym-1.json"))
 
-	// 6. Valid cleanup.
+	// 6. Valid cleanup removes both mounted file and ledger record; repeated cleanup is idempotent.
 	cleanResp := callIPC(cfg, protocol.ActionCertChallengeCleanup, map[string]any{
-		"domain":    "site-a.example.com",
-		"file_name": "acmeToken_01",
+		"mount_task_id": "task-mount-1",
 	})
 	if !cleanResp.OK {
 		t.Fatalf("cleanup failed: %+v", cleanResp)
 	}
+	var cleanOut struct {
+		MountTaskID string `json:"mount_task_id"`
+		Domain      string `json:"domain"`
+		Path        string `json:"path"`
+		Removed     bool   `json:"removed"`
+	}
+	_ = json.Unmarshal(cleanResp.Data, &cleanOut)
+	if cleanOut.MountTaskID != "task-mount-1" || cleanOut.Domain != "site-a.example.com" || cleanOut.Path != mountedPath || !cleanOut.Removed {
+		t.Fatalf("unexpected cleanup output: %+v", cleanOut)
+	}
 	if _, err := os.Stat(mountedPath); !os.IsNotExist(err) {
 		t.Fatalf("expected mounted file to be removed")
+	}
+	if _, err := os.Stat(ledgerPath); !os.IsNotExist(err) {
+		t.Fatalf("expected ledger file to be removed")
+	}
+
+	repeatResp := callIPC(cfg, protocol.ActionCertChallengeCleanup, map[string]any{
+		"mount_task_id": "task-mount-1",
+	})
+	if !repeatResp.OK {
+		t.Fatalf("repeat cleanup failed: %+v", repeatResp)
+	}
+	var repeatOut struct {
+		Removed bool `json:"removed"`
+	}
+	_ = json.Unmarshal(repeatResp.Data, &repeatOut)
+	if repeatOut.Removed {
+		t.Fatalf("expected repeat cleanup removed=false, got true")
+	}
+}
+
+func TestCertChallengeCleanupOverlapAndPolicyRemoval(t *testing.T) {
+	cfg, root := setupTestHelperConfig(t)
+
+	// 1. Overlapping mounts targeting the same challenge path.
+	m1 := callIPCWithTask(cfg, "task-ov-1", protocol.ActionCertChallengeMount, map[string]any{
+		"domain":     "site-a.example.com",
+		"file_name":  "sameToken01",
+		"token_body": "v1",
+	})
+	m2 := callIPCWithTask(cfg, "task-ov-2", protocol.ActionCertChallengeMount, map[string]any{
+		"domain":     "site-a.example.com",
+		"file_name":  "sameToken01",
+		"token_body": "v2",
+	})
+	if !m1.OK || !m2.OK {
+		t.Fatalf("overlapping mounts failed: m1=%+v m2=%+v", m1, m2)
+	}
+
+	sharedPath := filepath.Join(root, "www", "acme", "sameToken01")
+	c1 := callIPC(cfg, protocol.ActionCertChallengeCleanup, map[string]any{
+		"mount_task_id": "task-ov-1",
+	})
+	if !c1.OK {
+		t.Fatalf("cleanup 1 failed: %+v", c1)
+	}
+	var c1Out struct {
+		Removed               bool `json:"removed"`
+		RetainedByActiveMount bool `json:"retained_by_active_mount"`
+	}
+	_ = json.Unmarshal(c1.Data, &c1Out)
+	if c1Out.Removed || !c1Out.RetainedByActiveMount {
+		t.Fatalf("expected retained_by_active_mount=true and removed=false, got %+v", c1Out)
+	}
+	if _, err := os.Stat(sharedPath); err != nil {
+		t.Fatalf("expected sharedPath to remain while task-ov-2 is active: %v", err)
+	}
+
+	c2 := callIPC(cfg, protocol.ActionCertChallengeCleanup, map[string]any{
+		"mount_task_id": "task-ov-2",
+	})
+	if !c2.OK {
+		t.Fatalf("cleanup 2 failed: %+v", c2)
+	}
+	var c2Out struct {
+		Removed bool `json:"removed"`
+	}
+	_ = json.Unmarshal(c2.Data, &c2Out)
+	if !c2Out.Removed {
+		t.Fatalf("expected second cleanup to remove file, got %+v", c2Out)
+	}
+	if _, err := os.Stat(sharedPath); !os.IsNotExist(err) {
+		t.Fatalf("expected sharedPath to be removed after final cleanup")
+	}
+
+	// 2. Cleanup succeeds even after the site policy is removed from policies.d.
+	mPol := callIPCWithTask(cfg, "task-pol-1", protocol.ActionCertChallengeMount, map[string]any{
+		"domain":     "site-a.example.com",
+		"file_name":  "polToken_01",
+		"token_body": "body",
+	})
+	if !mPol.OK {
+		t.Fatalf("mount before policy removal failed: %+v", mPol)
+	}
+	if err := os.Remove(filepath.Join(cfg.PoliciesDir, "site-a.yaml")); err != nil {
+		t.Fatal(err)
+	}
+	cPol := callIPC(cfg, protocol.ActionCertChallengeCleanup, map[string]any{
+		"mount_task_id": "task-pol-1",
+	})
+	if !cPol.OK {
+		t.Fatalf("cleanup after policy removal failed: %+v", cPol)
+	}
+	if _, err := os.Stat(filepath.Join(root, "www", "acme", "polToken_01")); !os.IsNotExist(err) {
+		t.Fatalf("expected polToken_01 to be removed after policy deletion")
 	}
 }
 
@@ -872,14 +1031,10 @@ func TestDeployExampleSitePolicies(t *testing.T) {
 			}
 
 			cleanRaw, _ := json.Marshal(map[string]any{
-				"domain":    "www.example.com",
-				"file_name": "acme-token-01",
+				"mount_task_id": "task-0123456789abcdef",
 			})
-			if _, _, err := sdk.Assemble[cert.ChallengeCleanupParams](cleanRaw, func(key string) (map[string]any, error) {
-				fields, _, lerr := ps.LookupCert(key)
-				return fields, lerr
-			}); err != nil {
-				t.Fatalf("Assemble[ChallengeCleanupParams] failed: %v", err)
+			if _, err := sdk.ParseRemoteParams[cert.ChallengeCleanupParams](cleanRaw); err != nil {
+				t.Fatalf("ParseRemoteParams[ChallengeCleanupParams] failed: %v", err)
 			}
 		})
 	}
@@ -914,7 +1069,7 @@ func TestCertMultiDomainWildcardAndConflicts(t *testing.T) {
 	}
 
 	// 1. Multi-domain SAN: mount via www.example.com, deploy via example.com.
-	mResp := callIPC(cfg, protocol.ActionCertChallengeMount, map[string]any{
+	mResp := callIPCWithTask(cfg, "task-multi-san", protocol.ActionCertChallengeMount, map[string]any{
 		"domain":     "www.example.com",
 		"file_name":  "token_01",
 		"token_body": "body",
@@ -937,7 +1092,7 @@ func TestCertMultiDomainWildcardAndConflicts(t *testing.T) {
 	}
 
 	// 2. Exact policy beats wildcard policy: api.wild.example.com -> apiChal, blog.wild.example.com -> wildChal.
-	apiResp := callIPC(cfg, protocol.ActionCertChallengeMount, map[string]any{
+	apiResp := callIPCWithTask(cfg, "task-multi-api", protocol.ActionCertChallengeMount, map[string]any{
 		"domain":     "api.wild.example.com",
 		"file_name":  "token_api",
 		"token_body": "api",
@@ -949,7 +1104,7 @@ func TestCertMultiDomainWildcardAndConflicts(t *testing.T) {
 		t.Fatalf("expected api.wild.example.com to hit apiChal: %v", err)
 	}
 
-	blogResp := callIPC(cfg, protocol.ActionCertChallengeMount, map[string]any{
+	blogResp := callIPCWithTask(cfg, "task-multi-blog", protocol.ActionCertChallengeMount, map[string]any{
 		"domain":     "blog.wild.example.com",
 		"file_name":  "token_blog",
 		"token_body": "blog",
@@ -971,7 +1126,7 @@ func TestCertMultiDomainWildcardAndConflicts(t *testing.T) {
 		t.Fatalf("expected ERR_POLICY_NOT_FOUND for a.b.wild.example.com, got %+v", deepResp)
 	}
 
-	// 4. Literal wildcard is rejected for HTTP challenge mount/cleanup.
+	// 4. Literal wildcard is rejected for HTTP challenge mount; legacy cleanup params rejected.
 	wcMount := callIPC(cfg, protocol.ActionCertChallengeMount, map[string]any{
 		"domain":     "*.wild.example.com",
 		"file_name":  "token_wc",
@@ -985,7 +1140,12 @@ func TestCertMultiDomainWildcardAndConflicts(t *testing.T) {
 		"file_name": "token_wc",
 	})
 	if wcClean.OK || wcClean.ErrorCode != protocol.ErrInvalidRequest {
-		t.Fatalf("expected ERR_INVALID_REQUEST for wildcard challenge cleanup, got %+v", wcClean)
+		t.Fatalf("expected ERR_INVALID_REQUEST for legacy challenge cleanup, got %+v", wcClean)
+	}
+	if cResp := callIPC(cfg, protocol.ActionCertChallengeCleanup, map[string]any{
+		"mount_task_id": "task-multi-san",
+	}); !cResp.OK {
+		t.Fatalf("cleanup of task-multi-san failed: %+v", cResp)
 	}
 
 	// 5. Wildcard SAN cert deployed to both wildcard policy and exact subdomain policy passes.

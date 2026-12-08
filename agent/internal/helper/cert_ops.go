@@ -10,6 +10,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -26,13 +27,24 @@ import (
 )
 
 const (
-	certFilename       = "fullchain.pem"
-	keyFilename        = "privkey.pem"
-	versionsDirName    = "versions"
-	currentLinkName    = "current"
-	deployLockFileName = ".deploy.lock"
-	nginxReloadTimeout = 30 * time.Second
+	certFilename            = "fullchain.pem"
+	keyFilename             = "privkey.pem"
+	versionsDirName         = "versions"
+	currentLinkName         = "current"
+	deployLockFileName      = ".deploy.lock"
+	challengesLockFileName  = ".challenges.lock"
+	maxChallengeRecordBytes = 64 << 10
+	nginxReloadTimeout      = 30 * time.Second
 )
+
+// ChallengeMountRecord tracks a challenge file mounted by romdal-helper for a specific mount task.
+type ChallengeMountRecord struct {
+	TaskID       string    `json:"task_id"`
+	Domain       string    `json:"domain"`
+	ChallengeDir string    `json:"challenge_dir"`
+	FileName     string    `json:"file_name"`
+	MountedAt    time.Time `json:"mounted_at"`
+}
 
 var challengeFilenameRegex = regexp.MustCompile(`^[a-zA-Z0-9_-]{8,128}$`)
 
@@ -53,9 +65,12 @@ func ValidateFilename(name string) error {
 	return nil
 }
 
-// CertChallengeMount atomically mounts an ACME/HTTP challenge file.
-func CertChallengeMount(cfg Config, ps *PolicyStore, rawParams json.RawMessage) (map[string]any, string, error) {
+// CertChallengeMount atomically mounts an ACME/HTTP challenge file and records it in the root-only challenge ledger.
+func CertChallengeMount(cfg Config, ps *PolicyStore, taskID string, rawParams json.RawMessage) (map[string]any, string, error) {
 	cfg.normalize()
+	if err := protocol.ValidateTaskID(taskID); err != nil {
+		return nil, "", sdk.NewError(protocol.ErrInvalidRequest, fmt.Sprintf("invalid task_id: %v", err))
+	}
 	var normDomain string
 	params, _, err := sdk.Assemble[cert.ChallengeMountParams](rawParams, func(key string) (map[string]any, error) {
 		fields, resolvedDomain, lookupErr := ps.LookupCert(key)
@@ -71,12 +86,54 @@ func CertChallengeMount(cfg Config, ps *PolicyStore, rawParams json.RawMessage) 
 	if err := ValidateFilename(params.FileName); err != nil {
 		return nil, normDomain, err
 	}
+	if err := ensureRealDir(params.ChallengeDir); err != nil {
+		return nil, normDomain, err
+	}
+	cleanChallengeDir := filepath.Clean(params.ChallengeDir)
+	dest := filepath.Join(cleanChallengeDir, params.FileName)
+	if fi, err := os.Lstat(dest); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+			return nil, normDomain, sdk.NewError(protocol.ErrSymlinkRejected, fmt.Sprintf("refusing to overwrite symlink or non-regular file %q", dest))
+		}
+	} else if !os.IsNotExist(err) {
+		return nil, normDomain, sdk.NewError(protocol.ErrInternal, err.Error())
+	}
+
+	if err := ensureChallengesDir(cfg.ChallengesDir); err != nil {
+		return nil, normDomain, err
+	}
+	lockFile, err := acquireChallengesLock(cfg.ChallengesDir)
+	if err != nil {
+		return nil, normDomain, err
+	}
+	defer func() {
+		_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
+		_ = lockFile.Close()
+	}()
+
+	rec := ChallengeMountRecord{
+		TaskID:       taskID,
+		Domain:       normDomain,
+		ChallengeDir: cleanChallengeDir,
+		FileName:     params.FileName,
+		MountedAt:    cfg.NowFunc().UTC(),
+	}
+	recBytes, err := json.Marshal(rec)
+	if err != nil {
+		return nil, normDomain, sdk.NewError(protocol.ErrInternal, fmt.Sprintf("marshal challenge record: %v", err))
+	}
+	recordPath := filepath.Join(cfg.ChallengesDir, taskID+".json")
+	if err := atomicWriteNoSymlink(recordPath, recBytes, 0600, "", nil); err != nil {
+		return nil, normDomain, err
+	}
+
 	mode := params.FileMode
 	if mode == 0 {
 		mode = 0644
 	}
-	dest := filepath.Join(params.ChallengeDir, params.FileName)
 	if err := atomicWriteNoSymlink(dest, []byte(params.TokenBody), mode, params.ChallengeOwner, cfg.ChownFunc); err != nil {
+		_ = os.Remove(recordPath)
+		syncDir(cfg.ChallengesDir)
 		return nil, normDomain, err
 	}
 	return map[string]any{
@@ -86,42 +143,206 @@ func CertChallengeMount(cfg Config, ps *PolicyStore, rawParams json.RawMessage) 
 	}, normDomain, nil
 }
 
-// CertChallengeCleanup safely removes an expired challenge file after verifying it is not a symlink.
-func CertChallengeCleanup(cfg Config, ps *PolicyStore, rawParams json.RawMessage) (map[string]any, string, error) {
+// CertChallengeCleanup safely removes a challenge file recorded for mount_task_id after verifying it is not a symlink.
+func CertChallengeCleanup(cfg Config, rawParams json.RawMessage) (map[string]any, string, error) {
 	cfg.normalize()
-	var normDomain string
-	params, _, err := sdk.Assemble[cert.ChallengeCleanupParams](rawParams, func(key string) (map[string]any, error) {
-		fields, resolvedDomain, lookupErr := ps.LookupCert(key)
-		normDomain = resolvedDomain
-		return fields, lookupErr
-	})
+	params, err := sdk.ParseRemoteParams[cert.ChallengeCleanupParams](rawParams)
 	if err != nil {
-		return nil, normDomain, err
+		return nil, "", err
 	}
-	if protocol.IsWildcardDomain(normDomain) {
-		return nil, normDomain, sdk.NewError(protocol.ErrInvalidRequest, "wildcard domain is not allowed for cert.challenge.cleanup")
+	if err := protocol.ValidateTaskID(params.MountTaskID); err != nil {
+		return nil, "", sdk.NewError(protocol.ErrInvalidRequest, fmt.Sprintf("invalid mount_task_id: %v", err))
 	}
-	if err := ValidateFilename(params.FileName); err != nil {
-		return nil, normDomain, err
-	}
-	if err := ensureRealDir(params.ChallengeDir); err != nil {
-		return nil, normDomain, err
-	}
-	dest := filepath.Join(params.ChallengeDir, params.FileName)
-	fi, err := os.Lstat(dest)
+
+	fi, err := os.Lstat(cfg.ChallengesDir)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return map[string]any{"domain": normDomain, "path": dest, "removed": false}, normDomain, nil
+			return map[string]any{
+				"mount_task_id": params.MountTaskID,
+				"removed":       false,
+			}, params.MountTaskID, nil
 		}
-		return nil, normDomain, sdk.NewError(protocol.ErrInternal, err.Error())
+		return nil, params.MountTaskID, sdk.NewError(protocol.ErrInternal, fmt.Sprintf("stat challenges dir %q: %v", cfg.ChallengesDir, err))
 	}
-	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
-		return nil, normDomain, sdk.NewError(protocol.ErrSymlinkRejected, fmt.Sprintf("refusing to remove non-regular file or symlink %q", dest))
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		return nil, params.MountTaskID, sdk.NewError(protocol.ErrSymlinkRejected, fmt.Sprintf("challenges dir %q must be a real directory (not symlink)", cfg.ChallengesDir))
+	}
+
+	lockFile, err := acquireChallengesLock(cfg.ChallengesDir)
+	if err != nil {
+		return nil, params.MountTaskID, err
+	}
+	defer func() {
+		_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
+		_ = lockFile.Close()
+	}()
+
+	recordPath := filepath.Join(cfg.ChallengesDir, params.MountTaskID+".json")
+	rec, exists, err := readChallengeRecord(recordPath)
+	if err != nil {
+		return nil, params.MountTaskID, err
+	}
+	if !exists {
+		return map[string]any{
+			"mount_task_id": params.MountTaskID,
+			"removed":       false,
+		}, params.MountTaskID, nil
+	}
+
+	if rec.TaskID != params.MountTaskID {
+		return nil, params.MountTaskID, sdk.NewError(protocol.ErrInternal, fmt.Sprintf("challenge record task_id %q does not match %q", rec.TaskID, params.MountTaskID))
+	}
+	if err := ValidateFilename(rec.FileName); err != nil {
+		return nil, rec.Domain, err
+	}
+	if err := ensureRealDir(rec.ChallengeDir); err != nil {
+		return nil, rec.Domain, err
+	}
+
+	dest := filepath.Join(filepath.Clean(rec.ChallengeDir), rec.FileName)
+	retained, err := hasOtherActiveMountForPath(cfg.ChallengesDir, params.MountTaskID, dest)
+	if err != nil {
+		return nil, rec.Domain, err
+	}
+	if retained {
+		if err := os.Remove(recordPath); err != nil && !os.IsNotExist(err) {
+			return nil, rec.Domain, sdk.NewError(protocol.ErrInternal, err.Error())
+		}
+		syncDir(cfg.ChallengesDir)
+		return map[string]any{
+			"mount_task_id":            params.MountTaskID,
+			"domain":                   rec.Domain,
+			"path":                     dest,
+			"removed":                  false,
+			"retained_by_active_mount": true,
+		}, rec.Domain, nil
+	}
+
+	destFI, err := os.Lstat(dest)
+	if err != nil {
+		if os.IsNotExist(err) {
+			if rmErr := os.Remove(recordPath); rmErr != nil && !os.IsNotExist(rmErr) {
+				return nil, rec.Domain, sdk.NewError(protocol.ErrInternal, rmErr.Error())
+			}
+			syncDir(cfg.ChallengesDir)
+			return map[string]any{
+				"mount_task_id": params.MountTaskID,
+				"domain":        rec.Domain,
+				"path":          dest,
+				"removed":       false,
+			}, rec.Domain, nil
+		}
+		return nil, rec.Domain, sdk.NewError(protocol.ErrInternal, err.Error())
+	}
+	if destFI.Mode()&os.ModeSymlink != 0 || !destFI.Mode().IsRegular() {
+		return nil, rec.Domain, sdk.NewError(protocol.ErrSymlinkRejected, fmt.Sprintf("refusing to remove non-regular file or symlink %q", dest))
 	}
 	if err := os.Remove(dest); err != nil {
-		return nil, normDomain, sdk.NewError(protocol.ErrInternal, err.Error())
+		return nil, rec.Domain, sdk.NewError(protocol.ErrInternal, err.Error())
 	}
-	return map[string]any{"domain": normDomain, "path": dest, "removed": true}, normDomain, nil
+	if err := os.Remove(recordPath); err != nil && !os.IsNotExist(err) {
+		return nil, rec.Domain, sdk.NewError(protocol.ErrInternal, err.Error())
+	}
+	syncDir(cfg.ChallengesDir)
+	return map[string]any{
+		"mount_task_id": params.MountTaskID,
+		"domain":        rec.Domain,
+		"path":          dest,
+		"removed":       true,
+	}, rec.Domain, nil
+}
+
+func ensureChallengesDir(dir string) error {
+	clean := filepath.Clean(strings.TrimSpace(dir))
+	if !filepath.IsAbs(clean) || clean == "/" {
+		return sdk.NewError(protocol.ErrInvalidRequest, fmt.Sprintf("challenges_dir %q must be an absolute non-root path", dir))
+	}
+	parent := filepath.Dir(clean)
+	if _, err := os.Lstat(parent); os.IsNotExist(err) {
+		if mkErr := os.MkdirAll(parent, 0700); mkErr != nil {
+			return sdk.NewError(protocol.ErrInternal, fmt.Sprintf("create challenges parent %q: %v", parent, mkErr))
+		}
+	}
+	return ensureRealDirOrCreate(clean, 0700, "", nil)
+}
+
+func acquireChallengesLock(challengesDir string) (*os.File, error) {
+	lockPath := filepath.Join(challengesDir, challengesLockFileName)
+	f, err := os.OpenFile(lockPath, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW, 0600)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return nil, sdk.NewError(protocol.ErrSymlinkRejected, fmt.Sprintf("challenges lock %q must not be a symlink", lockPath))
+		}
+		return nil, sdk.NewError(protocol.ErrInternal, fmt.Sprintf("open challenges lock %q: %v", lockPath, err))
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		_ = f.Close()
+		return nil, sdk.NewError(protocol.ErrInternal, fmt.Sprintf("flock %q: %v", lockPath, err))
+	}
+	return f, nil
+}
+
+func readChallengeRecord(path string) (*ChallengeMountRecord, bool, error) {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, false, nil
+		}
+		return nil, false, sdk.NewError(protocol.ErrInternal, fmt.Sprintf("stat challenge record %q: %v", path, err))
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return nil, false, sdk.NewError(protocol.ErrSymlinkRejected, fmt.Sprintf("challenge record %q must be a regular non-symlink file", path))
+	}
+	if fi.Size() > maxChallengeRecordBytes {
+		return nil, false, sdk.NewError(protocol.ErrInternal, fmt.Sprintf("challenge record %q exceeds max size", path))
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return nil, false, sdk.NewError(protocol.ErrSymlinkRejected, fmt.Sprintf("challenge record %q must not be a symlink", path))
+		}
+		return nil, false, sdk.NewError(protocol.ErrInternal, fmt.Sprintf("open challenge record %q: %v", path, err))
+	}
+	defer f.Close()
+
+	data, err := io.ReadAll(io.LimitReader(f, maxChallengeRecordBytes+1))
+	if err != nil {
+		return nil, false, sdk.NewError(protocol.ErrInternal, fmt.Sprintf("read challenge record %q: %v", path, err))
+	}
+	if int64(len(data)) > maxChallengeRecordBytes {
+		return nil, false, sdk.NewError(protocol.ErrInternal, fmt.Sprintf("challenge record %q exceeds max size", path))
+	}
+	var rec ChallengeMountRecord
+	if err := json.Unmarshal(data, &rec); err != nil {
+		return nil, false, sdk.NewError(protocol.ErrInternal, fmt.Sprintf("parse challenge record %q: %v", path, err))
+	}
+	return &rec, true, nil
+}
+
+func hasOtherActiveMountForPath(challengesDir, excludeTaskID, targetPath string) (bool, error) {
+	entries, err := os.ReadDir(challengesDir)
+	if err != nil {
+		return false, sdk.NewError(protocol.ErrInternal, fmt.Sprintf("read challenges dir %q: %v", challengesDir, err))
+	}
+	cleanTarget := filepath.Clean(targetPath)
+	excludeName := excludeTaskID + ".json"
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || strings.HasPrefix(name, ".") || !strings.HasSuffix(name, ".json") || name == excludeName {
+			continue
+		}
+		rec, exists, err := readChallengeRecord(filepath.Join(challengesDir, name))
+		if err != nil {
+			return false, err
+		}
+		if !exists {
+			continue
+		}
+		if filepath.Clean(filepath.Join(rec.ChallengeDir, rec.FileName)) == cleanTarget {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // CertDeploy validates X.509 certificate & private key match, verifies SAN coverage,

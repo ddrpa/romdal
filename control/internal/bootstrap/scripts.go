@@ -83,7 +83,7 @@ func renderInstallScript(tok, baseURL string, opts Options, cfg protocol.Bootstr
 	b.WriteString("    install -d -m 0755 -o root -g root /usr/local/bin /usr/local/libexec\n")
 	b.WriteString("    install -d -m 0750 -o root -g romdal /etc/romdal\n")
 	b.WriteString("    install -d -m 0700 -o romdal -g romdal /var/lib/romdal /var/lib/romdal/identity /var/lib/romdal/staging\n")
-	b.WriteString("    install -d -m 0700 -o root -g root /etc/romdal-helper /etc/romdal-helper/policies.d /var/lib/romdal-helper /var/lib/romdal-helper/rollback\n\n")
+	b.WriteString("    install -d -m 0700 -o root -g root /etc/romdal-helper /etc/romdal-helper/policies.d /var/lib/romdal-helper /var/lib/romdal-helper/rollback /var/lib/romdal-helper/challenges\n\n")
 
 	if hasCA {
 		writeHeredoc(&b, "/etc/romdal/ca.crt", opts.CACertPEM, "0640", "root:romdal")
