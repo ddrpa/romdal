@@ -15,9 +15,7 @@ debug_mode: false
 enabled_actions:
   - cert.challenge.mount
   - cert.deploy
-  - cert.rollback
   - cert.challenge.cleanup
-  - nginx.reload
 
 # Agent 私有可写状态目录（默认值 "/var/lib/romdal"）
 state_dir: "/var/lib/romdal"

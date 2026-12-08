@@ -10,8 +10,6 @@ func TestValidateActionName(t *testing.T) {
 		"cert.deploy",
 		"cert.challenge.mount",
 		"cert.challenge.cleanup",
-		"cert.rollback",
-		"nginx.reload",
 		"sys.mode",
 		"sys.self_update",
 		"custom-mod.sub_action",
@@ -44,11 +42,11 @@ func TestValidateActionName(t *testing.T) {
 }
 
 func TestNormalizeEnabledActions(t *testing.T) {
-	got, err := NormalizeEnabledActions([]string{" cert.deploy ", "sys.mode", "nginx.reload", "cert.deploy", "sys.upgrade"})
+	got, err := NormalizeEnabledActions([]string{" cert.deploy ", "sys.mode", "cert.challenge.mount", "cert.deploy", "sys.upgrade"})
 	if err != nil {
 		t.Fatalf("NormalizeEnabledActions failed: %v", err)
 	}
-	want := []string{"cert.deploy", "nginx.reload"}
+	want := []string{"cert.deploy", "cert.challenge.mount"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %v, want %v", got, want)
 	}
@@ -73,8 +71,8 @@ func TestActionHelpers(t *testing.T) {
 	if !IsSysAction("sys.mode") || !IsSysAction(" sys.upgrade ") || IsSysAction("cert.deploy") {
 		t.Fatal("unexpected IsSysAction result")
 	}
-	actions := []string{"cert.deploy", "nginx.reload"}
-	if !HasAction(actions, "cert.deploy") || HasAction(actions, "cert.rollback") {
+	actions := []string{"cert.deploy", "cert.challenge.mount"}
+	if !HasAction(actions, "cert.deploy") || HasAction(actions, "cert.challenge.cleanup") {
 		t.Fatal("unexpected HasAction result")
 	}
 	if !HasActionPrefix(actions, "cert.") || HasActionPrefix(actions, "docker.") {

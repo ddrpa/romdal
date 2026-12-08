@@ -23,14 +23,6 @@ type CertDeployParams struct {
 	CertOwner     string   `json:"cert_owner" source:"local"`
 }
 
-// CertRollbackParams defines the orthogonal parameters for cert.rollback.
-type CertRollbackParams struct {
-	Domain        string   `json:"domain" source:"remote" role:"lookup_key" required:"true"`
-	TargetVersion int      `json:"target_version,omitempty" source:"remote"`
-	Domains       []string `json:"domains" source:"local" required:"true"`
-	CertDir       string   `json:"cert_dir" source:"local" required:"true"`
-}
-
 // ChallengeCleanupParams defines the orthogonal parameters for cert.challenge.cleanup.
 type ChallengeCleanupParams struct {
 	Domain               string   `json:"domain" source:"remote" role:"lookup_key" required:"true"`

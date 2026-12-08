@@ -48,21 +48,18 @@ type NodeRecord struct {
 
 // TaskRecord represents a row in the tasks table.
 type TaskRecord struct {
-	TaskID       string               `json:"task_id"`
-	NodeID       string               `json:"node_id"`
-	TaskType     string               `json:"task_type"`
-	Priority     int                  `json:"priority"`
-	RemoteParams json.RawMessage      `json:"remote_params"`
-	Result       json.RawMessage      `json:"result,omitempty"`
-	Status       protocol.TaskStatus  `json:"status"`
-	ChainID      string               `json:"chain_id,omitempty"`
-	ParentTaskID string               `json:"parent_task_id,omitempty"`
-	TriggerOn    protocol.TaskTrigger `json:"trigger_on,omitempty"`
-	RetryCount   int                  `json:"retry_count"`
-	LastError    string               `json:"last_error,omitempty"`
-	CreatedAt    time.Time            `json:"created_at"`
-	DispatchedAt *time.Time           `json:"dispatched_at,omitempty"`
-	AckedAt      *time.Time           `json:"acked_at,omitempty"`
+	TaskID       string              `json:"task_id"`
+	NodeID       string              `json:"node_id"`
+	TaskType     string              `json:"task_type"`
+	Priority     int                 `json:"priority"`
+	RemoteParams json.RawMessage     `json:"remote_params"`
+	Result       json.RawMessage     `json:"result,omitempty"`
+	Status       protocol.TaskStatus `json:"status"`
+	RetryCount   int                 `json:"retry_count"`
+	LastError    string              `json:"last_error,omitempty"`
+	CreatedAt    time.Time           `json:"created_at"`
+	DispatchedAt *time.Time          `json:"dispatched_at,omitempty"`
+	AckedAt      *time.Time          `json:"acked_at,omitempty"`
 }
 
 // OutboxEvent represents a row in the outbox_events table.
@@ -155,9 +152,6 @@ func (s *Store) migrate() error {
 			remote_params_json TEXT NOT NULL,
 			result_json TEXT NOT NULL DEFAULT '',
 			status TEXT NOT NULL,
-			chain_id TEXT NOT NULL DEFAULT '',
-			parent_task_id TEXT NOT NULL DEFAULT '',
-			trigger_on TEXT NOT NULL DEFAULT '',
 			retry_count INTEGER NOT NULL DEFAULT 0,
 			last_error TEXT NOT NULL DEFAULT '',
 			created_at DATETIME NOT NULL,
@@ -165,8 +159,6 @@ func (s *Store) migrate() error {
 			acked_at DATETIME
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_tasks_node_status_prio ON tasks(node_id, status, priority DESC, created_at ASC);`,
-		`CREATE INDEX IF NOT EXISTS idx_tasks_chain_id ON tasks(chain_id, created_at ASC);`,
-		`CREATE INDEX IF NOT EXISTS idx_tasks_parent_task_id ON tasks(parent_task_id);`,
 		`CREATE TABLE IF NOT EXISTS outbox_events (
 			event_id TEXT PRIMARY KEY,
 			event_type TEXT NOT NULL,
@@ -755,36 +747,8 @@ type SubmitTaskInput struct {
 	AutoBurst    bool
 }
 
-// SubmitChainStepInput defines a single step in an atomic linear/branching task chain.
-type SubmitChainStepInput struct {
-	TaskType     string
-	Priority     int
-	RemoteParams json.RawMessage
-	ParentIndex  int                  // -1 for root task; >= 0 index of parent step
-	TriggerOn    protocol.TaskTrigger // "" for root; TriggerOnSuccess or TriggerOnFailure
-}
-
 // SubmitTask inserts a task with a newly generated task_id, optionally inserting a head-of-queue sys.mode(burst).
 func (s *Store) SubmitTask(ctx context.Context, in SubmitTaskInput) (*TaskRecord, error) {
-	_, tasks, err := s.SubmitTaskChain(ctx, in.NodeID, in.AutoBurst, []SubmitChainStepInput{
-		{
-			TaskType:     in.TaskType,
-			Priority:     in.Priority,
-			RemoteParams: in.RemoteParams,
-			ParentIndex:  -1,
-		},
-	})
-	if err != nil {
-		return nil, err
-	}
-	return &tasks[0], nil
-}
-
-// SubmitTaskChain atomically inserts a root task and optional WAITING child tasks in one transaction.
-func (s *Store) SubmitTaskChain(ctx context.Context, nodeID string, autoBurst bool, steps []SubmitChainStepInput) (string, []TaskRecord, error) {
-	if len(steps) == 0 {
-		return "", nil, fmt.Errorf("task chain must have at least one step")
-	}
 	now := time.Now().UTC()
 
 	s.writeMu.Lock()
@@ -792,114 +756,74 @@ func (s *Store) SubmitTaskChain(ctx context.Context, nodeID string, autoBurst bo
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return "", nil, err
+		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if autoBurst {
+	if in.AutoBurst {
 		var curMode string
-		if err := tx.QueryRowContext(ctx, `SELECT current_mode FROM nodes WHERE node_id = ?`, nodeID).Scan(&curMode); err == nil {
+		if err := tx.QueryRowContext(ctx, `SELECT current_mode FROM nodes WHERE node_id = ?`, in.NodeID).Scan(&curMode); err == nil {
 			if curMode == string(protocol.ModeCruise) {
 				burstID := newID("task")
 				burstParams, _ := json.Marshal(protocol.SysModeParams{Mode: protocol.ModeBurst})
 				_, err := tx.ExecContext(ctx,
 					`INSERT INTO tasks (task_id, node_id, task_type, priority, remote_params_json, status, created_at)
 					 VALUES (?, ?, 'sys.mode', 100, ?, ?, ?)`,
-					burstID, nodeID, string(burstParams), string(protocol.TaskStatusPending), now,
+					burstID, in.NodeID, string(burstParams), string(protocol.TaskStatusPending), now,
 				)
 				if err != nil {
-					return "", nil, err
+					return nil, err
 				}
 			}
 		}
 	}
 
-	var chainID string
-	if len(steps) > 1 {
-		chainID = newID("chain")
+	taskID := newID("task")
+	rawParams := in.RemoteParams
+	if len(rawParams) == 0 {
+		rawParams = json.RawMessage("{}")
 	}
-	taskIDs := make([]string, len(steps))
-	for i := range steps {
-		taskIDs[i] = newID("task")
+	_, err = tx.ExecContext(ctx,
+		`INSERT INTO tasks (task_id, node_id, task_type, priority, remote_params_json, status, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		taskID, in.NodeID, in.TaskType, in.Priority, string(rawParams), string(protocol.TaskStatusPending), now,
+	)
+	if err != nil {
+		return nil, err
 	}
 
-	for i, step := range steps {
-		rawParams := step.RemoteParams
-		if len(rawParams) == 0 {
-			rawParams = json.RawMessage("{}")
-		}
-		status := protocol.TaskStatusPending
-		parentTaskID := ""
-		triggerOn := ""
-		if i > 0 {
-			if step.ParentIndex < 0 || step.ParentIndex >= i {
-				return "", nil, fmt.Errorf("invalid parent index %d for step %d", step.ParentIndex, i)
-			}
-			status = protocol.TaskStatusWaiting
-			parentTaskID = taskIDs[step.ParentIndex]
-			triggerOn = string(step.TriggerOn)
-		}
-		createdAt := now.Add(time.Duration(i) * time.Microsecond)
-		_, err = tx.ExecContext(ctx,
-			`INSERT INTO tasks (task_id, node_id, task_type, priority, remote_params_json, status, chain_id, parent_task_id, trigger_on, created_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			taskIDs[i], nodeID, step.TaskType, step.Priority, string(rawParams), string(status), chainID, parentTaskID, triggerOn, createdAt,
-		)
-		if err != nil {
-			return "", nil, err
-		}
-
-		evtPayload := map[string]any{
-			"task_id":   taskIDs[i],
-			"node_id":   nodeID,
-			"task_type": step.TaskType,
-			"status":    status,
-		}
-		if chainID != "" {
-			evtPayload["chain_id"] = chainID
-		}
-		if parentTaskID != "" {
-			evtPayload["parent_task_id"] = parentTaskID
-			evtPayload["trigger_on"] = triggerOn
-		}
-		if err := insertOutboxTx(ctx, tx, "task.created", evtPayload, now); err != nil {
-			return "", nil, err
-		}
+	if err := insertOutboxTx(ctx, tx, "task.created", map[string]any{
+		"task_id":   taskID,
+		"node_id":   in.NodeID,
+		"task_type": in.TaskType,
+		"status":    protocol.TaskStatusPending,
+	}, now); err != nil {
+		return nil, err
 	}
 
 	if err := tx.Commit(); err != nil {
-		return "", nil, err
+		return nil, err
 	}
 
-	created := make([]TaskRecord, 0, len(taskIDs))
-	for _, id := range taskIDs {
-		rec, err := s.GetTask(ctx, id)
-		if err != nil {
-			return "", nil, err
-		}
-		created = append(created, *rec)
-	}
-	return chainID, created, nil
+	return s.GetTask(ctx, taskID)
 }
 
-const taskSelectCols = `SELECT task_id, node_id, task_type, priority, remote_params_json, result_json, status, chain_id, parent_task_id, trigger_on, retry_count, last_error, created_at, dispatched_at, acked_at FROM tasks`
+const taskSelectCols = `SELECT task_id, node_id, task_type, priority, remote_params_json, result_json, status, retry_count, last_error, created_at, dispatched_at, acked_at FROM tasks`
 
 func scanTask(scanner interface{ Scan(dest ...any) error }) (*TaskRecord, error) {
 	var (
 		t          TaskRecord
 		paramsStr  string
 		resultStr  string
-		triggerStr string
 		dispatched sql.NullTime
 		acked      sql.NullTime
 	)
 	err := scanner.Scan(
 		&t.TaskID, &t.NodeID, &t.TaskType, &t.Priority,
-		&paramsStr, &resultStr, &t.Status, &t.ChainID, &t.ParentTaskID, &triggerStr,
+		&paramsStr, &resultStr, &t.Status,
 		&t.RetryCount, &t.LastError,
 		&t.CreatedAt, &dispatched, &acked,
 	)
-	t.TriggerOn = protocol.TaskTrigger(triggerStr)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
@@ -924,31 +848,6 @@ func scanTask(scanner interface{ Scan(dest ...any) error }) (*TaskRecord, error)
 // GetTask retrieves a task by task_id.
 func (s *Store) GetTask(ctx context.Context, taskID string) (*TaskRecord, error) {
 	return scanTask(s.db.QueryRowContext(ctx, taskSelectCols+` WHERE task_id = ?`, taskID))
-}
-
-// ListChainTasks returns all tasks belonging to chainID ordered by creation sequence.
-func (s *Store) ListChainTasks(ctx context.Context, chainID string) ([]TaskRecord, error) {
-	rows, err := s.db.QueryContext(ctx, taskSelectCols+` WHERE chain_id = ? ORDER BY created_at ASC, rowid ASC`, chainID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var tasks []TaskRecord
-	for rows.Next() {
-		t, err := scanTask(rows)
-		if err != nil {
-			return nil, err
-		}
-		tasks = append(tasks, *t)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	if len(tasks) == 0 {
-		return nil, ErrNotFound
-	}
-	return tasks, nil
 }
 
 // PollNextTask updates node heartbeat/capabilities and atomically returns the highest-priority
@@ -1025,17 +924,15 @@ func (s *Store) PollNextTask(ctx context.Context, nodeID string, caps protocol.N
 }
 
 // AckTask transitions a task according to AckStatus, scrubs secrets on terminal states,
-// promotes matching chained follow-up tasks (and cascade-cancels unchosen branches),
 // and writes outbox events in the same SQLite transaction.
-// It returns unlockedFollowUp=true when a downstream task is active/promoted for immediate execution.
-func (s *Store) AckTask(ctx context.Context, nodeID string, req protocol.AckRequest) (bool, error) {
+func (s *Store) AckTask(ctx context.Context, nodeID string, req protocol.AckRequest) error {
 	now := time.Now().UTC()
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return false, err
+		return err
 	}
 	defer func() { _ = tx.Rollback() }()
 
@@ -1051,19 +948,14 @@ func (s *Store) AckTask(ctx context.Context, nodeID string, req protocol.AckRequ
 	).Scan(&taskType, &paramsStr, &status, &retryCount)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return false, ErrNotFound
+			return ErrNotFound
 		}
-		return false, err
+		return err
 	}
 
 	// Idempotent if already in terminal ACKED/DEAD_LETTER/CANCELLED state.
 	if status == protocol.TaskStatusAcked || status == protocol.TaskStatusDeadLetter || status == protocol.TaskStatusCancelled {
-		var pendingChildren int
-		_ = tx.QueryRowContext(ctx,
-			`SELECT COUNT(*) FROM tasks WHERE parent_task_id = ? AND status IN (?, ?)`,
-			req.TaskID, string(protocol.TaskStatusPending), string(protocol.TaskStatusDispatched),
-		).Scan(&pendingChildren)
-		return pendingChildren > 0, tx.Commit()
+		return tx.Commit()
 	}
 
 	var nextStatus protocol.TaskStatus
@@ -1093,7 +985,7 @@ func (s *Store) AckTask(ctx context.Context, nodeID string, req protocol.AckRequ
 			retryCount++
 		}
 	default:
-		return false, fmt.Errorf("unknown ack status %q", req.Status)
+		return fmt.Errorf("unknown ack status %q", req.Status)
 	}
 
 	scrubbedParams := paramsStr
@@ -1113,7 +1005,7 @@ func (s *Store) AckTask(ctx context.Context, nodeID string, req protocol.AckRequ
 		string(nextStatus), retryCount, lastErr, string(req.Result), scrubbedParams, ackedAt, req.TaskID,
 	)
 	if err != nil {
-		return false, err
+		return err
 	}
 
 	if eventType != "" {
@@ -1127,44 +1019,14 @@ func (s *Store) AckTask(ctx context.Context, nodeID string, req protocol.AckRequ
 			"duration_ms": req.DurationMS,
 			"acked_at":    now,
 		}, now); err != nil {
-			return false, err
+			return err
 		}
 	}
 
-	unlockedFollowUp := false
-	if nextStatus == protocol.TaskStatusAcked || nextStatus == protocol.TaskStatusDeadLetter {
-		promoteTrigger := protocol.TriggerOnSuccess
-		cancelTrigger := protocol.TriggerOnFailure
-		cancelReason := fmt.Sprintf("skipped: parent task %s succeeded", req.TaskID)
-		if nextStatus == protocol.TaskStatusDeadLetter {
-			promoteTrigger = protocol.TriggerOnFailure
-			cancelTrigger = protocol.TriggerOnSuccess
-			cancelReason = fmt.Sprintf("skipped: parent task %s failed", req.TaskID)
-		}
-
-		res, err := tx.ExecContext(ctx,
-			`UPDATE tasks SET status = ? WHERE parent_task_id = ? AND trigger_on = ? AND status = ?`,
-			string(protocol.TaskStatusPending), req.TaskID, string(promoteTrigger), string(protocol.TaskStatusWaiting),
-		)
-		if err != nil {
-			return false, err
-		}
-		if n, _ := res.RowsAffected(); n > 0 {
-			unlockedFollowUp = true
-		}
-		if err := cascadeCancelWaitingTx(ctx, tx, req.TaskID, string(cancelTrigger), cancelReason, now); err != nil {
-			return false, err
-		}
-	}
-
-	if err := tx.Commit(); err != nil {
-		return false, err
-	}
-	return unlockedFollowUp, nil
+	return tx.Commit()
 }
 
-// CancelTask cancels a WAITING, PENDING, or DISPATCHED task, scrubs sensitive parameters,
-// and recursively cancels all WAITING descendant tasks in the chain.
+// CancelTask cancels a PENDING or DISPATCHED task and scrubs sensitive parameters.
 func (s *Store) CancelTask(ctx context.Context, taskID string) error {
 	now := time.Now().UTC()
 	s.writeMu.Lock()
@@ -1186,7 +1048,7 @@ func (s *Store) CancelTask(ctx context.Context, taskID string) error {
 		}
 		return err
 	}
-	if status != protocol.TaskStatusWaiting && status != protocol.TaskStatusPending && status != protocol.TaskStatusDispatched {
+	if status != protocol.TaskStatusPending && status != protocol.TaskStatusDispatched {
 		return ErrConflict
 	}
 
@@ -1201,72 +1063,7 @@ func (s *Store) CancelTask(ctx context.Context, taskID string) error {
 	if err := insertOutboxTx(ctx, tx, "task.cancelled", map[string]any{"task_id": taskID}, now); err != nil {
 		return err
 	}
-	if err := cascadeCancelWaitingTx(ctx, tx, taskID, "", fmt.Sprintf("cancelled: parent task %s cancelled", taskID), now); err != nil {
-		return err
-	}
 	return tx.Commit()
-}
-
-func cascadeCancelWaitingTx(ctx context.Context, tx *sql.Tx, rootParentID, firstTriggerFilter, reason string, now time.Time) error {
-	type queueItem struct {
-		parentID      string
-		triggerFilter string
-	}
-	queue := []queueItem{{parentID: rootParentID, triggerFilter: firstTriggerFilter}}
-
-	for len(queue) > 0 {
-		cur := queue[0]
-		queue = queue[1:]
-
-		query := `SELECT task_id, task_type, remote_params_json FROM tasks WHERE parent_task_id = ? AND status = ?`
-		args := []any{cur.parentID, string(protocol.TaskStatusWaiting)}
-		if cur.triggerFilter != "" {
-			query += ` AND trigger_on = ?`
-			args = append(args, cur.triggerFilter)
-		}
-
-		rows, err := tx.QueryContext(ctx, query, args...)
-		if err != nil {
-			return err
-		}
-		type childRow struct {
-			id     string
-			tType  string
-			params string
-		}
-		var children []childRow
-		for rows.Next() {
-			var c childRow
-			if err := rows.Scan(&c.id, &c.tType, &c.params); err != nil {
-				rows.Close()
-				return err
-			}
-			children = append(children, c)
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return err
-		}
-		rows.Close()
-
-		for _, c := range children {
-			scrubbed := string(protocol.ScrubSensitiveParams(c.tType, json.RawMessage(c.params)))
-			if _, err := tx.ExecContext(ctx,
-				`UPDATE tasks SET status = ?, last_error = ?, remote_params_json = ?, acked_at = ? WHERE task_id = ?`,
-				string(protocol.TaskStatusCancelled), reason, scrubbed, now, c.id,
-			); err != nil {
-				return err
-			}
-			if err := insertOutboxTx(ctx, tx, "task.cancelled", map[string]any{
-				"task_id": c.id,
-				"reason":  reason,
-			}, now); err != nil {
-				return err
-			}
-			queue = append(queue, queueItem{parentID: c.id})
-		}
-	}
-	return nil
 }
 
 // UpsertRelease registers a signed release bundle in the releases table.

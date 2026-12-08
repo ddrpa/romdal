@@ -104,9 +104,7 @@ curl -sS -X POST https://control.example.com:8443/api/v1/bootstrap-tokens \
       "enabled_actions": [
         "cert.challenge.mount",
         "cert.deploy",
-        "cert.rollback",
-        "cert.challenge.cleanup",
-        "nginx.reload"
+        "cert.challenge.cleanup"
       ],
       "policies": {
         "example-com": {
@@ -157,7 +155,7 @@ curl -sS -X POST https://control.example.com:8443/api/v1/tasks \
     }
   }'
 
-# 部署证书并编排后续 nginx.reload 与失败补偿 cert.rollback
+# 部署证书（自动校验 SAN、版本化落盘并执行 systemctl reload nginx，失败自动回滚）
 curl -sS -X POST https://control.example.com:8443/api/v1/tasks \
   -H "Authorization: Bearer your-strong-admin-api-key" \
   -H "Content-Type: application/json" \
@@ -169,15 +167,6 @@ curl -sS -X POST https://control.example.com:8443/api/v1/tasks \
       "domain": "example.com",
       "fullchain_pem": "-----BEGIN CERTIFICATE-----\n...",
       "private_key_pem": "-----BEGIN PRIVATE KEY-----\n..."
-    },
-    "on_success": {
-      "task_type": "nginx.reload",
-      "on_failure": {
-        "task_type": "cert.rollback",
-        "remote_params": {
-          "domain": "example.com"
-        }
-      }
     }
   }'
 
@@ -210,10 +199,9 @@ curl -sS -X POST https://control.example.com:8443/api/v1/tasks \
 | `POST /api/v1/nodes/{node_id}/reenroll-tokens` | 签发原地重注册令牌（默认立即吊销旧凭证，复用原 `node_id`；未传 `policies` 保留现有策略，传入 `policies` 则先清空再全量同步） |
 | `POST /api/v1/nodes/{node_id}/revoke` | 立即吊销节点凭证（支持 `mode`: `revoke` / `uninstall`，返回宿主机清理命令） |
 | `POST /api/v1/nodes/{node_id}/mode` | 下发高优先级 `sys.mode` 切换指令（`cruise`/`burst`） |
-| `POST /api/v1/tasks` | 投递单任务或线性编排链（支持 `auto_burst`、`on_success` / `on_failure`） |
+| `POST /api/v1/tasks` | 投递单任务（支持 `auto_burst` 唤醒节点，编排由上层控制台负责） |
 | `GET /api/v1/tasks/{task_id}` | 查询任务状态（终态自动脱敏 `private_key_pem`） |
-| `POST /api/v1/tasks/{task_id}/cancel` | 取消任务（并级联取消其 `WAITING` 下游任务） |
-| `GET /api/v1/task-chains/{chain_id}` | 查询编排链内所有任务状态 |
+| `POST /api/v1/tasks/{task_id}/cancel` | 取消待执行任务并脱敏参数 |
 | `POST /api/v1/releases` | 注册签名发布包元数据（支持本地托管或外部 URL） |
 
 ### 南向节点 API（`enroll` 使用一次性令牌，其余需 `X-Node-ID` + `Bearer <node_token>`）

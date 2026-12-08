@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -55,8 +54,8 @@ func TestListNodesByDomain(t *testing.T) {
 	}
 
 	nodeA := enroll("web-a", []string{protocol.ActionCertDeploy}, []string{"www.example.com", "*.wild.example.com"})
-	nodeB := enroll("web-b", []string{protocol.ActionCertChallengeMount, protocol.ActionNginxReload}, []string{"other.example.net"})
-	nodeNginxOnly := enroll("web-nginx", []string{protocol.ActionNginxReload}, []string{"www.example.com"})
+	nodeB := enroll("web-b", []string{protocol.ActionCertChallengeMount, "custom.noop"}, []string{"other.example.net"})
+	nodeCustomOnly := enroll("web-custom", []string{"custom.noop"}, []string{"www.example.com"})
 	nodeRevoked := enroll("web-revoked", []string{protocol.ActionCertDeploy}, []string{"www.example.com"})
 	if _, _, err := st.RevokeNodeWithToken(ctx, nodeRevoked, protocol.BootstrapActionRevoke, time.Minute); err != nil {
 		t.Fatal(err)
@@ -142,20 +141,20 @@ func TestListNodesByDomain(t *testing.T) {
 	}
 
 	// 6. ?action= filtering (exact business action, sys.* matching all active, composable with ?domain=, invalid -> 400).
-	recNginx := doGet("/api/v1/nodes?action=nginx.reload")
-	if recNginx.Code != http.StatusOK {
-		t.Fatalf("GET ?action=nginx.reload failed: %d", recNginx.Code)
+	recCustom := doGet("/api/v1/nodes?action=custom.noop")
+	if recCustom.Code != http.StatusOK {
+		t.Fatalf("GET ?action=custom.noop failed: %d", recCustom.Code)
 	}
-	var nginxResp struct {
+	var customResp struct {
 		Nodes []store.NodeRecord `json:"nodes"`
 	}
-	_ = json.Unmarshal(recNginx.Body.Bytes(), &nginxResp)
-	gotNginxIDs := make(map[string]bool, len(nginxResp.Nodes))
-	for _, n := range nginxResp.Nodes {
-		gotNginxIDs[n.NodeID] = true
+	_ = json.Unmarshal(recCustom.Body.Bytes(), &customResp)
+	gotCustomIDs := make(map[string]bool, len(customResp.Nodes))
+	for _, n := range customResp.Nodes {
+		gotCustomIDs[n.NodeID] = true
 	}
-	if len(gotNginxIDs) != 2 || !gotNginxIDs[nodeB] || !gotNginxIDs[nodeNginxOnly] {
-		t.Fatalf("expected [web-b, web-nginx], got %+v", nginxResp.Nodes)
+	if len(gotCustomIDs) != 2 || !gotCustomIDs[nodeB] || !gotCustomIDs[nodeCustomOnly] {
+		t.Fatalf("expected [web-b, web-custom], got %+v", customResp.Nodes)
 	}
 
 	recSys := doGet("/api/v1/nodes?action=sys.mode")
@@ -185,7 +184,7 @@ func TestListNodesByDomain(t *testing.T) {
 	}
 }
 
-func TestNorthboundTaskChainSubmitAndQuery(t *testing.T) {
+func TestNorthboundSubmitAndQueryTask(t *testing.T) {
 	st, err := store.Open(filepath.Join(t.TempDir(), "romdal.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -201,7 +200,7 @@ func TestNorthboundTaskChainSubmitAndQuery(t *testing.T) {
 		BootstrapToken: tok,
 		Hostname:       "web-nb",
 		Capabilities: protocol.NodeCapabilities{
-			EnabledActions: []string{protocol.ActionCertDeploy, protocol.ActionCertRollback, protocol.ActionNginxReload},
+			EnabledActions: []string{protocol.ActionCertDeploy},
 			Resources:      map[string][]string{"cert": {"www.example.com"}},
 			CurrentMode:    protocol.ModeCruise,
 		},
@@ -218,14 +217,7 @@ func TestNorthboundTaskChainSubmitAndQuery(t *testing.T) {
 		"node_id": "` + nodeID + `",
 		"task_type": "cert.deploy",
 		"auto_burst": true,
-		"remote_params": {"domain":"www.example.com","fullchain_pem":"c","private_key_pem":"k"},
-		"on_success": {
-			"task_type": "nginx.reload",
-			"on_failure": {
-				"task_type": "cert.rollback",
-				"remote_params": {"domain":"www.example.com"}
-			}
-		}
+		"remote_params": {"domain":"www.example.com","fullchain_pem":"c","private_key_pem":"k"}
 	}`
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/tasks", bytes.NewReader([]byte(body)))
 	req.Header.Set("Authorization", "Bearer secret-admin")
@@ -236,31 +228,28 @@ func TestNorthboundTaskChainSubmitAndQuery(t *testing.T) {
 		t.Fatalf("POST /api/v1/tasks failed: %d %s", rec.Code, rec.Body.String())
 	}
 	var submitResp struct {
-		ChainID string             `json:"chain_id"`
-		Task    store.TaskRecord   `json:"task"`
-		Tasks   []store.TaskRecord `json:"tasks"`
+		Task store.TaskRecord `json:"task"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &submitResp); err != nil {
 		t.Fatal(err)
 	}
-	if submitResp.ChainID == "" || len(submitResp.Tasks) != 3 || !strings.HasPrefix(submitResp.ChainID, "chain-") {
-		t.Fatalf("unexpected chain submit response: %+v", submitResp)
+	if submitResp.Task.TaskID == "" || submitResp.Task.TaskType != protocol.ActionCertDeploy {
+		t.Fatalf("unexpected task submit response: %+v", submitResp)
 	}
 
-	// Query GET /api/v1/task-chains/{chain_id}.
-	getReq := httptest.NewRequest(http.MethodGet, "/api/v1/task-chains/"+submitResp.ChainID, nil)
+	// Query GET /api/v1/tasks/{task_id}.
+	getReq := httptest.NewRequest(http.MethodGet, "/api/v1/tasks/"+submitResp.Task.TaskID, nil)
 	getReq.Header.Set("Authorization", "Bearer secret-admin")
 	getRec := httptest.NewRecorder()
 	mux.ServeHTTP(getRec, getReq)
 	if getRec.Code != http.StatusOK {
-		t.Fatalf("GET /api/v1/task-chains failed: %d %s", getRec.Code, getRec.Body.String())
+		t.Fatalf("GET /api/v1/tasks failed: %d %s", getRec.Code, getRec.Body.String())
 	}
-	var chainResp struct {
-		ChainID string             `json:"chain_id"`
-		Tasks   []store.TaskRecord `json:"tasks"`
+	var taskResp store.TaskRecord
+	if err := json.Unmarshal(getRec.Body.Bytes(), &taskResp); err != nil {
+		t.Fatal(err)
 	}
-	_ = json.Unmarshal(getRec.Body.Bytes(), &chainResp)
-	if chainResp.ChainID != submitResp.ChainID || len(chainResp.Tasks) != 3 {
-		t.Fatalf("unexpected GET task-chains response: %+v", chainResp)
+	if taskResp.TaskID != submitResp.Task.TaskID || taskResp.Status != protocol.TaskStatusPending {
+		t.Fatalf("unexpected GET task response: %+v", taskResp)
 	}
 }

@@ -45,15 +45,6 @@ func (m *Module) Actions() map[string]sdk.HandlerFunc {
 			}
 			return sdk.CallHelper(ctx, tctx, protocol.ActionCertDeploy, remoteParams)
 		},
-		protocol.ActionCertRollback: sdk.TypedHandler(func(ctx context.Context, tctx sdk.TaskContext, params *CertRollbackParams) (any, error) {
-			if err := validateCertActionDomain(params.Domain, true); err != nil {
-				return nil, err
-			}
-			if params.TargetVersion < 0 {
-				return nil, sdk.NewError(protocol.ErrInvalidRequest, "target_version must be >= 0")
-			}
-			return sdk.CallHelper(ctx, tctx, protocol.ActionCertRollback, remoteParamsForRollback(params))
-		}),
 		protocol.ActionCertChallengeCleanup: func(ctx context.Context, tctx sdk.TaskContext, remoteParams json.RawMessage) (any, error) {
 			lookupKey, err := sdk.ValidateRemoteParams[ChallengeCleanupParams](remoteParams)
 			if err != nil {
@@ -65,15 +56,6 @@ func (m *Module) Actions() map[string]sdk.HandlerFunc {
 			return sdk.CallHelper(ctx, tctx, protocol.ActionCertChallengeCleanup, remoteParams)
 		},
 	}
-}
-
-func remoteParamsForRollback(p *CertRollbackParams) json.RawMessage {
-	payload := map[string]any{"domain": p.Domain}
-	if p.TargetVersion > 0 {
-		payload["target_version"] = p.TargetVersion
-	}
-	b, _ := json.Marshal(payload)
-	return b
 }
 
 func validateCertActionDomain(rawDomain string, allowWildcard bool) error {

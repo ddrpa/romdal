@@ -56,7 +56,6 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	apiMux.HandleFunc("POST /api/v1/tasks", h.handleSubmitTask)
 	apiMux.HandleFunc("GET /api/v1/tasks/{task_id}", h.handleGetTask)
 	apiMux.HandleFunc("POST /api/v1/tasks/{task_id}/cancel", h.handleCancelTask)
-	apiMux.HandleFunc("GET /api/v1/task-chains/{chain_id}", h.handleGetTaskChain)
 	apiMux.HandleFunc("POST /api/v1/releases", h.handleCreateRelease)
 
 	mux.Handle("/api/v1/", auth.AdminMiddleware(h.adminAPIKey, apiMux))
@@ -315,7 +314,7 @@ func (h *Handler) handleSubmitTask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid json")
 		return
 	}
-	res, err := h.scheduler.SubmitTaskGraph(r.Context(), req)
+	task, err := h.scheduler.SubmitTask(r.Context(), req)
 	if err != nil {
 		status := http.StatusBadRequest
 		switch {
@@ -329,29 +328,7 @@ func (h *Handler) handleSubmitTask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, status, err.Error())
 		return
 	}
-	resp := map[string]any{"task": res.Task}
-	if res.ChainID != "" {
-		resp["chain_id"] = res.ChainID
-		resp["tasks"] = res.Tasks
-	}
-	writeJSON(w, http.StatusCreated, resp)
-}
-
-func (h *Handler) handleGetTaskChain(w http.ResponseWriter, r *http.Request) {
-	chainID := r.PathValue("chain_id")
-	tasks, err := h.store.ListChainTasks(r.Context(), chainID)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "task chain not found")
-			return
-		}
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"chain_id": chainID,
-		"tasks":    tasks,
-	})
+	writeJSON(w, http.StatusCreated, map[string]any{"task": task})
 }
 
 func (h *Handler) handleGetTask(w http.ResponseWriter, r *http.Request) {

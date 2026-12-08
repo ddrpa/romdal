@@ -97,8 +97,7 @@ func (h *Handler) handleAck(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "task_id and status are required")
 		return
 	}
-	unlockedFollowUp, err := h.scheduler.AckTask(r.Context(), node.NodeID, req)
-	if err != nil {
+	if err := h.scheduler.AckTask(r.Context(), node.NodeID, req); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "task not found")
 			return
@@ -106,11 +105,7 @@ func (h *Handler) handleAck(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	resp := protocol.AckResponse{OK: true}
-	if unlockedFollowUp {
-		resp.DesiredMode = protocol.ModeBurst
-	}
-	writeJSON(w, http.StatusOK, resp)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (h *Handler) handleGetRelease(w http.ResponseWriter, r *http.Request) {

@@ -13,7 +13,7 @@ ExecStartPre=/usr/local/nginx/sbin/nginx -t
 ExecStart=/usr/local/nginx/sbin/nginx
 # Systemd 219 (CentOS 7) does NOT support multiple ExecReload= lines.
 # Chain -t and -s reload via /bin/sh -c so configuration errors synchronously fail systemctl reload nginx
-# and trigger downstream cert.rollback compensation.
+# and trigger cert.deploy automatic rollback.
 ExecReload=/bin/sh -c '/usr/local/nginx/sbin/nginx -t && /usr/local/nginx/sbin/nginx -s reload'
 ExecStop=/usr/local/nginx/sbin/nginx -s quit
 

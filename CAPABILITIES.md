@@ -12,7 +12,7 @@ Römdal 的任务与命令分为 4 个层次：
 2. **业务扩展包任务（`agent/modules/*`）**：通过 `sdk.Module` 接口注册，必须在节点 `/etc/romdal/agent.yaml` 的 `enabled_actions` 中显式声明每一个允许的动作。参数采用**正交隔离**设计：
    * `source:"remote"`：由控制面在 `remote_params` 中下发。
    * `source:"local"`：仅从目标机只读策略目录 `/etc/romdal-helper/policies.d/*.yaml` 读取。若远端任务试图传入 `source:"local"` 字段，会被 `romdal-agent` / `romdal-helper` 直接拒绝并返回 `ERR_ILLEGAL_REMOTE_PARAM`。
-   * 目前项目已实现的业务扩展包为 **`cert`** 与 **`nginx`**（纯动作模块，由 `enabled_actions` 按动作授权）。
+   * 目前项目已实现的业务扩展包为 **`cert`**（由 `enabled_actions` 按动作授权，结合 `policies.d/*.yaml` 中的站点策略）。
 3. **Agent ↔ Helper 内部特权 IPC 动作**：仅限本机 `romdal-agent` 通过 `sudo -n` 调用无参数的 `romdal-helper`，经由匿名 Stdin/Stdout 传输 JSON（请求体上限 `2MB`），**不可由控制面直接作为 `task_type` 下发**。
 4. **内置命令行（CLI）与运维脚本**：包括 `romdal-agent`、`romdal-helper`、`romdal-control` 的命令行子命令与参数、`romdal-boot-guard.sh` 启动守卫脚本、控制面 `/bootstrap/v1/*` 引导脚本端点以及 `Makefile` 构建命令。
 
@@ -23,10 +23,8 @@ Römdal 的任务与命令分为 4 个层次：
 | 内置系统任务 | `sys.mode` | `sys` | 控制面 `POST /api/v1/nodes/{node_id}/mode` 或 `POST /api/v1/tasks` | 切换节点巡航（`cruise`）与爆发（`burst`）轮询模式 |
 | 内置系统任务 | `sys.upgrade` | `sys` | 控制面 `POST /api/v1/tasks` | 拉取签名发布包并通过 `romdal-helper` 原子自更新 |
 | 业务扩展包任务 | `cert.challenge.mount` | `cert` | 控制面 `POST /api/v1/tasks` | 原子挂载 ACME/HTTP 验证文件 |
-| 业务扩展包任务 | `cert.deploy` | `cert` | 控制面 `POST /api/v1/tasks` | 校验并版本化不可变落盘 X.509 证书与私钥，单次 `rename` 原子切换 `versions/current` 软链（仅做证书落盘，不触发服务重载） |
-| 业务扩展包任务 | `cert.rollback` | `cert` | 控制面 `POST /api/v1/tasks` | 原子将 `versions/current` 软链回退至指定版本或上一历史版本（保留全部版本目录） |
+| 业务扩展包任务 | `cert.deploy` | `cert` | 控制面 `POST /api/v1/tasks` | 校验并版本化不可变落盘 X.509 证书与私钥，原子切换 `versions/current` 软链并执行 `/usr/bin/systemctl reload nginx`（失败自动回滚） |
 | 业务扩展包任务 | `cert.challenge.cleanup` | `cert` | 控制面 `POST /api/v1/tasks` | 安全校验并清理过期 HTTP 验证文件 |
-| 业务扩展包任务 | `nginx.reload` | `nginx` | 控制面 `POST /api/v1/tasks` | 执行 `/usr/bin/systemctl reload nginx` 重载 Nginx 服务（通常作为 `cert.deploy` 的 `on_success` 下游编排任务） |
 | 内部特权 IPC | `sys.capabilities` | `helper` | 本机 `romdal-agent` 注册/轮询时内部调用 | 扫描本地策略并返回非敏感逻辑资源键清单 |
 | 内部特权 IPC | `sys.self_update` | `helper` | 本机 `romdal-agent` 执行 `sys.upgrade` 时内部调用 | OpenSSH 验签、防降级校验、安全解压、预检、备份与原子替换 |
 | 内部特权 IPC | `sys.verify_health` | `helper` | 本机 `romdal-agent` 每次启动 `RunOnce` 时内部调用 | 校验本地策略健康度，健康时提交删除待验证更新标记 |
@@ -86,7 +84,7 @@ Römdal 的任务与命令分为 4 个层次：
 定义位置：[agent/modules/cert/module.go](../agent/modules/cert/module.go)、[agent/modules/cert/types.go](../agent/modules/cert/types.go)、[agent/internal/helper/cert_ops.go](../agent/internal/helper/cert_ops.go)。
 
 * **启用前提**：
-  1. 目标机 `/etc/romdal/agent.yaml` 中配置 `enabled_actions` 包含所需动作（如 `cert.challenge.mount`、`cert.deploy`、`cert.rollback`、`cert.challenge.cleanup`）。
+  1. 目标机 `/etc/romdal/agent.yaml` 中配置 `enabled_actions` 包含所需动作（如 `cert.challenge.mount`、`cert.deploy`、`cert.challenge.cleanup`）。
   2. 目标机 `/etc/romdal-helper/policies.d/*.yaml` 中通过 `cert:` 列表配置站点策略，且每条策略显式声明非空 `domains` 列表（单节点内不可重复声明同一归一化域名，支持多域名 SAN 与单级通配符 `*.example.com`）。
   3. 控制面调度器在 `POST /api/v1/tasks` 入队时会校验节点的 `enabled_actions` 是否包含该具体动作，以及 `remote_params.domain` 是否匹配节点上报的 `capabilities.resources.cert` 白名单（精确优先，支持单级通配符回退）。
 
@@ -131,31 +129,13 @@ Römdal 的任务与命令分为 4 个层次：
   2. **路径校验**：校验 `cert_dir` 为非 `/` 绝对路径。
   3. **目录初始化、互斥锁与预检**：确认或创建真实目录 `<cert_dir>` 与 `<cert_dir>/versions`（配置 `cert_owner` 时 `0750` 否则 `0755`），对 `<cert_dir>/.deploy.lock`（`0600`）加 `flock` 独占锁；预检根目录静态软链与 `versions/current` 合法性（若根目录存在普通文件或非预期软链则拒绝并返回 `ERR_SYMLINK_REJECTED`），计算下一递增版本号 `N = maxVersion + 1`。
   4. **不可变版本落盘**：在 `<cert_dir>/versions/.staging-<pid>-<rand>`（`0700`）中以 `O_CREATE|O_EXCL|O_NOFOLLOW` 写入证书（`0644`）与私钥（`0600`），完成 `fchmod`/`fchown`/`fsync` 后原子 `rename` 为 `<cert_dir>/versions/<N>`。
-  5. **原子软链切换**：通过同目录临时软链 + 单次 `rename(2)` 原子切换 `versions/current -> <N>`，并在 `<cert_dir>/` 根目录按需创建静态相对软链 `fullchain.pem -> versions/current/fullchain.pem` 与 `privkey.pem -> versions/current/privkey.pem`。所有历史成功版本均保留不自动清理（若创建根目录软链自身失败则自动清理本次失败版本并恢复 `versions/current`）。
-* **返回输出**：`{"domain", "matched_domains", "cert_dir", "version", "previous_version", "current_link", "version_dir", "cert_path", "key_path"}`
+  5. **原子软链切换与 NGINX 重载**：通过同目录临时软链 + 单次 `rename(2)` 原子切换 `versions/current -> <N>`，并在 `<cert_dir>/` 根目录按需创建静态相对软链 `fullchain.pem -> versions/current/fullchain.pem` 与 `privkey.pem -> versions/current/privkey.pem`。所有历史成功版本均保留不自动清理。
+  6. **内置服务重载与锁内自动回滚**：在仍持有 `.deploy.lock` 期间固定执行 `/usr/bin/systemctl reload nginx`（不使用 Shell，30s 超时），由目标机标准化的 `nginx.service` `ExecReload` 完成 `-t` 预检与 `-s reload`。若重载失败，则在锁内自动将 `versions/current` 恢复至上一版本（首次部署则同步移除根目录软链）并删除本次失败版本目录 `versions/<N>`，返回 `ERR_NGINX_RELOAD_FAILED`。
+* **返回输出**：`{"domain", "matched_domains", "cert_dir", "version", "previous_version", "current_link", "version_dir", "cert_path", "key_path", "reloaded": true}`
 
 ---
 
-### 3.3 `cert.rollback` — 回退证书版本
-
-* **参数（`cert.CertRollbackParams`）**：
-
-| 参数名 | 类型 | 来源 | 必填 | 说明 |
-| :--- | :--- | :--- | :--- | :--- |
-| `domain` | `string` | `source:"remote"` | 是 | 站点域名（`role:"lookup_key"`） |
-| `target_version` | `int` | `source:"remote"` | 否 | 目标版本号；省略或为 `0` 时自动回退到小于当前版本的最大历史版本 |
-| `domains` | `[]string` | `source:"local"` | 是 | 本地策略声明的站点域名列表 |
-| `cert_dir` | `string` | `source:"local"` | 是 | 版本化证书根目录 |
-
-* **执行操作**：
-  1. 对 `<cert_dir>/.deploy.lock` 加独占锁，校验根目录软链与 `versions/current` 合法性。
-  2. 定位目标版本目录 `<cert_dir>/versions/<target_version>`（若无更早历史版本或目标版本不存在则返回 `ERR_ROLLBACK_UNAVAILABLE`），确认目标证书和私钥为常规非符号链接文件。
-  3. 通过单次 `rename(2)` 原子将 `versions/current` 切换至 `<target_version>`，并保留所有版本目录供审计。
-* **返回输出**：`{"domain", "matched_domains", "cert_dir", "previous_version", "version", "current_link", "version_dir", "cert_path", "key_path"}`
-
----
-
-### 3.4 `cert.challenge.cleanup` — 清理过期验证文件
+### 3.3 `cert.challenge.cleanup` — 清理过期验证文件
 
 * **参数（`cert.ChallengeCleanupParams`）**：
 
@@ -176,25 +156,11 @@ Römdal 的任务与命令分为 4 个层次：
 
 ---
 
-## 3.5 业务扩展包任务：`nginx` 模块
-
-定义位置：[agent/modules/nginx/module.go](../agent/modules/nginx/module.go)、[agent/modules/nginx/types.go](../agent/modules/nginx/types.go)、[agent/internal/helper/nginx_ops.go](../agent/internal/helper/nginx_ops.go)。
-
-* **启用前提**：目标机 `/etc/romdal/agent.yaml` 中配置 `enabled_actions` 包含 `nginx.reload`（无需额外配置 `policies.d` 本地策略）。
-
-### `nginx.reload` — 预检并重载 Nginx
-
-* **参数**：无（`remote_params` 必须为空或 `{}`，传入任意字段返回 `ERR_INVALID_REQUEST`）。
-* **执行操作**：由 `romdal-helper` 直接调用固定绝对路径执行 `/usr/bin/systemctl reload nginx`（不使用 Shell，带 `30s` 超时），由目标机标准化的 `nginx.service` `ExecReload` 完成 `-t` 预检与 `-s reload`；失败返回 `ERR_NGINX_RELOAD_FAILED`。
-* **返回输出**：`{"service": "nginx", "action": "reload", "reloaded": true}`
-
----
-
 ## 4. Agent ↔ Helper 内部特权 IPC 动作
 
 定义位置：[pkg/protocol/ipc.go](../pkg/protocol/ipc.go)、[agent/internal/helper/dispatcher.go](../agent/internal/helper/dispatcher.go)。
 
-`romdal-helper` 在 IPC 模式下接收 `IPCRequest`（`request_id`、`task_id`、`action`、`remote_params`），其中 `cert.challenge.mount`、`cert.deploy`、`cert.rollback`、`cert.challenge.cleanup`、`nginx.reload` 对应第 3 节的同名任务；其余 3 个 `sys.*` 动作仅限本机内部调用：
+`romdal-helper` 在 IPC 模式下接收 `IPCRequest`（`request_id`、`task_id`、`action`、`remote_params`），其中 `cert.challenge.mount`、`cert.deploy`、`cert.challenge.cleanup` 对应第 3 节的同名任务；其余 3 个 `sys.*` 动作仅限本机内部调用：
 
 | IPC Action | 参数（`remote_params`） | 执行操作与返回 |
 | :--- | :--- | :--- |
@@ -254,11 +220,9 @@ Römdal 的任务与命令分为 4 个层次：
 | 字段 | 类型 | 必填 | 说明 |
 | :--- | :--- | :--- | :--- |
 | `node_id` | `string` | 是 | 目标节点 ID（节点须处于 `ACTIVE` 状态） |
-| `task_type` | `string` | 是 | 任务类型（如 `sys.mode`、`sys.upgrade`、`cert.challenge.mount`、`cert.deploy`、`cert.rollback`、`cert.challenge.cleanup`、`nginx.reload`） |
+| `task_type` | `string` | 是 | 任务类型（如 `sys.mode`、`sys.upgrade`、`cert.challenge.mount`、`cert.deploy`、`cert.challenge.cleanup`） |
 | `remote_params` | `object` | 按任务要求 | 仅允许对应任务的 `source:"remote"` 参数 |
 | `auto_burst` | `bool` | 否 | 为 `true` 时在节点下一次 `poll` 时自动插队并切入 `burst` 模式 |
-| `on_success` | `object` | 否 | 线性链式编排：当前任务进入 `ACKED` 后自动激活的子任务（支持递归嵌套 `on_success` / `on_failure`） |
-| `on_failure` | `object` | 否 | 线性链式编排：当前任务进入 `DEAD_LETTER` 后自动激活的补偿任务（控制面同步下发 `desired_mode: "burst"` 保持爆发模式） |
 
 ### 6.2 标准协议错误码（[pkg/protocol/envelope.go](../pkg/protocol/envelope.go)）
 
@@ -270,8 +234,7 @@ Römdal 的任务与命令分为 4 个层次：
 | `ERR_SYMLINK_REJECTED` | 目标目录或目标/暂存文件为符号链接或非常规文件 |
 | `ERR_CERT_KEY_MISMATCH` | X.509 证书链格式无效，或叶证书与私钥不匹配 |
 | `ERR_CERT_DOMAIN_MISMATCH` | X.509 叶证书 SAN 未覆盖请求域名或本地策略声明的全部 `domains` |
-| `ERR_NGINX_RELOAD_FAILED` | `nginx.reload` 执行 `nginx -t` 或 `systemctl reload nginx` 失败 |
-| `ERR_ROLLBACK_UNAVAILABLE` | `cert.rollback` 无可用历史版本或指定版本号不存在 |
+| `ERR_NGINX_RELOAD_FAILED` | `cert.deploy` 执行 `nginx -t` 或 `systemctl reload nginx` 失败（已自动回滚证书版本） |
 | `ERR_SIG_INVALID` | 发布包 `manifest.json.sig` OpenSSH 签名校验失败 |
 | `ERR_DOWNGRADE_REJECTED` | 自更新目标版本不大于当前运行版本，拒绝降级 |
 | `ERR_HASH_MISMATCH` | 归档包或内部文件 SHA-256 校验失败，或缺少必需文件 |

@@ -27,7 +27,6 @@ func setupTestScheduler(t *testing.T) (*Scheduler, *store.Store, string) {
 			EnabledActions: []string{
 				protocol.ActionCertChallengeMount,
 				protocol.ActionCertDeploy,
-				protocol.ActionCertRollback,
 				protocol.ActionCertChallengeCleanup,
 			},
 			Policies: map[string]any{
@@ -50,7 +49,6 @@ func setupTestScheduler(t *testing.T) (*Scheduler, *store.Store, string) {
 			EnabledActions: []string{
 				protocol.ActionCertChallengeMount,
 				protocol.ActionCertDeploy,
-				protocol.ActionCertRollback,
 				protocol.ActionCertChallengeCleanup,
 			},
 			Resources:    map[string][]string{"cert": {"www.example.com", "*.wild.example.com"}},
@@ -135,7 +133,7 @@ func TestSchedulerDomainCapabilityValidation(t *testing.T) {
 	}
 }
 
-func TestSchedulerNginxRollbackAndChainPrecheck(t *testing.T) {
+func TestSchedulerActionAllowlist(t *testing.T) {
 	st, err := store.Open(filepath.Join(t.TempDir(), "romdal.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -164,19 +162,18 @@ func TestSchedulerNginxRollbackAndChainPrecheck(t *testing.T) {
 	}
 
 	certDeployOnlyNode := enrollWithActions([]string{protocol.ActionCertDeploy})
-	certNoRollbackNode := enrollWithActions([]string{protocol.ActionCertDeploy, protocol.ActionNginxReload})
-	fullNode := enrollWithActions([]string{protocol.ActionCertDeploy, protocol.ActionCertRollback, protocol.ActionNginxReload})
+	staleRollbackNode := enrollWithActions([]string{protocol.ActionCertDeploy, "cert.rollback"})
 	emptyNode := enrollWithActions([]string{})
 	sched := New(st)
 
-	// 0. Partial action allowlist: cert.deploy allowed, cert.challenge.mount & cert.rollback denied; sys.* still allowed on empty node.
-	certDeployCheckNode := enrollWithActions([]string{protocol.ActionCertDeploy})
+	// 1. Partial action allowlist: cert.deploy allowed, disabled actions denied; sys.* still allowed on empty node.
 	if _, err := sched.SubmitTask(ctx, SubmitTaskRequest{
-		NodeID:       certDeployCheckNode,
+		NodeID:       certDeployOnlyNode,
 		TaskType:     protocol.ActionCertDeploy,
+		AutoBurst:    true,
 		RemoteParams: json.RawMessage(`{"domain":"www.example.com","fullchain_pem":"c","private_key_pem":"k"}`),
 	}); err != nil {
-		t.Fatalf("expected cert.deploy to succeed on certDeployCheckNode, got %v", err)
+		t.Fatalf("expected cert.deploy to succeed on certDeployOnlyNode, got %v", err)
 	}
 	if _, err := sched.SubmitTask(ctx, SubmitTaskRequest{
 		NodeID:       certDeployOnlyNode,
@@ -200,68 +197,19 @@ func TestSchedulerNginxRollbackAndChainPrecheck(t *testing.T) {
 		t.Fatalf("expected sys.upgrade to succeed on emptyNode, got %v", err)
 	}
 
-	// 1. Chain fails upfront if downstream step requires disabled nginx.reload or cert.rollback (0 tasks created).
-	if _, err := sched.SubmitTaskGraph(ctx, SubmitTaskRequest{
+	// 2. Removed actions (cert.rollback, nginx.reload) are rejected.
+	if _, err := sched.SubmitTask(ctx, SubmitTaskRequest{
 		NodeID:       certDeployOnlyNode,
-		TaskType:     protocol.ActionCertDeploy,
-		RemoteParams: json.RawMessage(`{"domain":"www.example.com","fullchain_pem":"c","private_key_pem":"k"}`),
-		OnSuccess: &TaskChainStep{
-			TaskType: protocol.ActionNginxReload,
-		},
+		TaskType:     "nginx.reload",
+		RemoteParams: json.RawMessage(`{}`),
 	}); !errors.Is(err, ErrCapabilityDenied) {
-		t.Fatalf("expected ErrCapabilityDenied for chain with disabled nginx.reload, got %v", err)
+		t.Fatalf("expected ErrCapabilityDenied for removed nginx.reload, got %v", err)
 	}
-	if env, _, _ := st.PollNextTask(ctx, certDeployOnlyNode, protocol.NodeCapabilities{}); env != nil {
-		t.Fatalf("expected 0 tasks created when downstream chain step fails precheck")
-	}
-	if _, err := sched.SubmitTaskGraph(ctx, SubmitTaskRequest{
-		NodeID:       certNoRollbackNode,
-		TaskType:     protocol.ActionCertDeploy,
-		RemoteParams: json.RawMessage(`{"domain":"www.example.com","fullchain_pem":"c","private_key_pem":"k"}`),
-		OnSuccess: &TaskChainStep{
-			TaskType: protocol.ActionNginxReload,
-			OnFailure: &TaskChainStep{
-				TaskType:     protocol.ActionCertRollback,
-				RemoteParams: json.RawMessage(`{"domain":"www.example.com"}`),
-			},
-		},
-	}); !errors.Is(err, ErrCapabilityDenied) {
-		t.Fatalf("expected ErrCapabilityDenied for chain missing cert.rollback, got %v", err)
-	}
-
-	// 2. nginx.reload rejects unknown params.
 	if _, err := sched.SubmitTask(ctx, SubmitTaskRequest{
-		NodeID:       fullNode,
-		TaskType:     protocol.ActionNginxReload,
-		RemoteParams: json.RawMessage(`{"extra":1}`),
+		NodeID:       staleRollbackNode,
+		TaskType:     "cert.rollback",
+		RemoteParams: json.RawMessage(`{"domain":"www.example.com"}`),
 	}); !errors.Is(err, ErrInvalidTask) {
-		t.Fatalf("expected ErrInvalidTask for nginx.reload with extra params, got %v", err)
-	}
-
-	// 3. cert.rollback validates domain and target_version >= 0.
-	if _, err := sched.SubmitTask(ctx, SubmitTaskRequest{
-		NodeID:       fullNode,
-		TaskType:     protocol.ActionCertRollback,
-		RemoteParams: json.RawMessage(`{"domain":"www.example.com","target_version":-1}`),
-	}); !errors.Is(err, ErrInvalidTask) {
-		t.Fatalf("expected ErrInvalidTask for negative target_version, got %v", err)
-	}
-
-	// 4. Full valid chain succeeds atomically.
-	res, err := sched.SubmitTaskGraph(ctx, SubmitTaskRequest{
-		NodeID:       fullNode,
-		TaskType:     protocol.ActionCertDeploy,
-		AutoBurst:    true,
-		RemoteParams: json.RawMessage(`{"domain":"www.example.com","fullchain_pem":"c","private_key_pem":"k"}`),
-		OnSuccess: &TaskChainStep{
-			TaskType: protocol.ActionNginxReload,
-			OnFailure: &TaskChainStep{
-				TaskType:     protocol.ActionCertRollback,
-				RemoteParams: json.RawMessage(`{"domain":"www.example.com"}`),
-			},
-		},
-	})
-	if err != nil || res.ChainID == "" || len(res.Tasks) != 3 {
-		t.Fatalf("expected valid 3-step chain, got res=%+v err=%v", res, err)
+		t.Fatalf("expected ErrInvalidTask for removed cert.rollback, got %v", err)
 	}
 }

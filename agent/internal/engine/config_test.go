@@ -204,16 +204,9 @@ func TestDeployExampleAgentConfigs(t *testing.T) {
 			if cfg.DebugMode {
 				t.Fatal("expected DebugMode == false")
 			}
-			if tc.name == "minimal" {
-				want := []string{"cert.challenge.mount", "cert.deploy", "cert.rollback", "cert.challenge.cleanup"}
-				if !reflect.DeepEqual(cfg.EnabledActions, want) {
-					t.Fatalf("unexpected minimal EnabledActions: %v, want %v", cfg.EnabledActions, want)
-				}
-			} else {
-				want := []string{"cert.challenge.mount", "cert.deploy", "cert.rollback", "cert.challenge.cleanup", "nginx.reload"}
-				if !reflect.DeepEqual(cfg.EnabledActions, want) {
-					t.Fatalf("unexpected full EnabledActions: %v, want %v", cfg.EnabledActions, want)
-				}
+			want := []string{"cert.challenge.mount", "cert.deploy", "cert.challenge.cleanup"}
+			if !reflect.DeepEqual(cfg.EnabledActions, want) {
+				t.Fatalf("unexpected %s EnabledActions: %v, want %v", tc.name, cfg.EnabledActions, want)
 			}
 			if cfg.StateDir != "/var/lib/romdal" || cfg.CruiseInterval != time.Hour ||
 				cfg.BurstTTL != 6*time.Hour || cfg.MaxTaskRetries != 5 ||

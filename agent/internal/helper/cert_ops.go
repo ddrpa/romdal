@@ -1,6 +1,7 @@
 package helper
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
@@ -10,12 +11,14 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"romdal/agent/modules/cert"
 	"romdal/agent/pkg/sdk"
@@ -26,8 +29,9 @@ const (
 	certFilename       = "fullchain.pem"
 	keyFilename        = "privkey.pem"
 	versionsDirName    = "versions"
-	currentLinkName     = "current"
-	deployLockFileName  = ".deploy.lock"
+	currentLinkName    = "current"
+	deployLockFileName = ".deploy.lock"
+	nginxReloadTimeout = 30 * time.Second
 )
 
 var challengeFilenameRegex = regexp.MustCompile(`^[a-zA-Z0-9_-]{8,128}$`)
@@ -122,7 +126,8 @@ func CertChallengeCleanup(cfg Config, ps *PolicyStore, rawParams json.RawMessage
 
 // CertDeploy validates X.509 certificate & private key match, verifies SAN coverage,
 // writes an immutable versioned directory (<cert_dir>/versions/<N>/), atomically switches
-// versions/current via a single rename(2), and maintains static root relative symlinks.
+// versions/current via a single rename(2), maintains static root relative symlinks, and reloads
+// nginx via systemd while holding .deploy.lock (automatically rolling back on reload failure).
 func CertDeploy(cfg Config, ps *PolicyStore, rawParams json.RawMessage) (map[string]any, string, error) {
 	cfg.normalize()
 	var normDomain string
@@ -276,6 +281,13 @@ func CertDeploy(cfg Config, ps *PolicyStore, rawParams json.RawMessage) (map[str
 		createdKeyLink = true
 	}
 
+	if err := cfg.NginxReloadRunner(); err != nil {
+		if rbErr := rollback(); rbErr != nil {
+			return nil, normDomain, sdk.NewError(protocol.ErrNginxReloadFailed, fmt.Sprintf("%v (rollback failed: %v)", err, rbErr))
+		}
+		return nil, normDomain, sdk.NewError(protocol.ErrNginxReloadFailed, err.Error())
+	}
+
 	return map[string]any{
 		"domain":           normDomain,
 		"matched_domains":  params.Domains,
@@ -286,123 +298,18 @@ func CertDeploy(cfg Config, ps *PolicyStore, rawParams json.RawMessage) (map[str
 		"version_dir":      versionDir,
 		"cert_path":        certLinkPath,
 		"key_path":         keyLinkPath,
+		"reloaded":         true,
 	}, normDomain, nil
 }
 
-// CertRollback atomically switches versions/current back to target_version (or the latest version
-// strictly below current when target_version is 0) while preserving all version directories.
-func CertRollback(cfg Config, ps *PolicyStore, rawParams json.RawMessage) (map[string]any, string, error) {
-	cfg.normalize()
-	var normDomain string
-	params, _, err := sdk.Assemble[cert.CertRollbackParams](rawParams, func(key string) (map[string]any, error) {
-		fields, resolvedDomain, lookupErr := ps.LookupCert(key)
-		normDomain = resolvedDomain
-		return fields, lookupErr
-	})
-	if err != nil {
-		return nil, normDomain, err
+// defaultReloadNginx executes hardcoded absolute systemctl reload without invoking any shell.
+func defaultReloadNginx() error {
+	ctx, cancel := context.WithTimeout(context.Background(), nginxReloadTimeout)
+	defer cancel()
+	if out, err := exec.CommandContext(ctx, "/usr/bin/systemctl", "reload", "nginx").CombinedOutput(); err != nil {
+		return fmt.Errorf("systemctl reload nginx failed: %v: %s", err, strings.TrimSpace(string(out)))
 	}
-	if params.TargetVersion < 0 {
-		return nil, normDomain, sdk.NewError(protocol.ErrInvalidRequest, "target_version must be >= 0")
-	}
-	certDir, err := validateCertDir(params.CertDir)
-	if err != nil {
-		return nil, normDomain, err
-	}
-	if err := ensureRealDir(certDir); err != nil {
-		return nil, normDomain, err
-	}
-
-	lockFile, err := acquireDeployLock(certDir)
-	if err != nil {
-		return nil, normDomain, err
-	}
-	defer func() {
-		_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
-		_ = lockFile.Close()
-	}()
-
-	versionsDir := filepath.Join(certDir, versionsDirName)
-	if err := ensureRealDir(versionsDir); err != nil {
-		return nil, normDomain, err
-	}
-	certLinkPath := filepath.Join(certDir, certFilename)
-	keyLinkPath := filepath.Join(certDir, keyFilename)
-	certRelTarget := filepath.Join(versionsDirName, currentLinkName, certFilename)
-	keyRelTarget := filepath.Join(versionsDirName, currentLinkName, keyFilename)
-
-	if _, err := inspectRootSymlink(certLinkPath, certRelTarget); err != nil {
-		return nil, normDomain, err
-	}
-	if _, err := inspectRootSymlink(keyLinkPath, keyRelTarget); err != nil {
-		return nil, normDomain, err
-	}
-
-	currentVersion, versions, err := scanVersionsDir(versionsDir)
-	if err != nil {
-		return nil, normDomain, err
-	}
-	if currentVersion == 0 {
-		return nil, normDomain, sdk.NewError(protocol.ErrRollbackUnavailable, "no active certificate version to roll back")
-	}
-
-	targetVersion := params.TargetVersion
-	if targetVersion > 0 {
-		found := false
-		for _, v := range versions {
-			if v == targetVersion {
-				found = true
-				break
-			}
-		}
-		if !found {
-			return nil, normDomain, sdk.NewError(protocol.ErrRollbackUnavailable, fmt.Sprintf("target certificate version %d does not exist", targetVersion))
-		}
-	} else {
-		for i := len(versions) - 1; i >= 0; i-- {
-			if versions[i] < currentVersion {
-				targetVersion = versions[i]
-				break
-			}
-		}
-		if targetVersion == 0 {
-			return nil, normDomain, sdk.NewError(protocol.ErrRollbackUnavailable, fmt.Sprintf("no previous certificate version available before version %d", currentVersion))
-		}
-	}
-
-	targetDir := filepath.Join(versionsDir, strconv.Itoa(targetVersion))
-	if err := ensureRealDir(targetDir); err != nil {
-		return nil, normDomain, err
-	}
-	for _, fname := range []string{certFilename, keyFilename} {
-		p := filepath.Join(targetDir, fname)
-		fi, statErr := os.Lstat(p)
-		if statErr != nil {
-			return nil, normDomain, sdk.NewError(protocol.ErrRollbackUnavailable, fmt.Sprintf("target version %d missing %s: %v", targetVersion, fname, statErr))
-		}
-		if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
-			return nil, normDomain, sdk.NewError(protocol.ErrSymlinkRejected, fmt.Sprintf("target version file %q must be a regular non-symlink file", p))
-		}
-	}
-
-	currentLink := filepath.Join(versionsDir, currentLinkName)
-	if targetVersion != currentVersion {
-		if err := atomicSymlinkReplace(currentLink, strconv.Itoa(targetVersion)); err != nil {
-			return nil, normDomain, err
-		}
-	}
-
-	return map[string]any{
-		"domain":           normDomain,
-		"matched_domains":  params.Domains,
-		"cert_dir":         certDir,
-		"previous_version": currentVersion,
-		"version":          targetVersion,
-		"current_link":     currentLink,
-		"version_dir":      targetDir,
-		"cert_path":        certLinkPath,
-		"key_path":         keyLinkPath,
-	}, normDomain, nil
+	return nil
 }
 
 func validateCertAndKey(fullchainPEM, privateKeyPEM string) (*x509.Certificate, error) {

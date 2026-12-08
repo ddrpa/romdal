@@ -9,9 +9,7 @@ const MaxIPCRequestBytes = 2 << 20
 const (
 	ActionCertChallengeMount   = "cert.challenge.mount"
 	ActionCertDeploy           = "cert.deploy"
-	ActionCertRollback         = "cert.rollback"
 	ActionCertChallengeCleanup = "cert.challenge.cleanup"
-	ActionNginxReload          = "nginx.reload"
 	ActionSysCapabilities      = "sys.capabilities"
 	ActionSysSelfUpdate        = "sys.self_update"
 	ActionSysVerifyHealth      = "sys.verify_health"

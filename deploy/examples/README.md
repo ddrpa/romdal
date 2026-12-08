@@ -41,7 +41,7 @@
 
 ## 目标机 NGINX Systemd 标准化接入
 
-`nginx.reload` 动作在特权侧固定执行 `/usr/bin/systemctl reload nginx`，由 `nginx.service` 自身的 `ExecReload` 完成配置预检（`-t`）与重载（`-s reload`）：
+`cert.deploy` 动作在切换证书软链后会在特权侧固定执行 `/usr/bin/systemctl reload nginx`，由 `nginx.service` 自身的 `ExecReload` 完成配置预检（`-t`）与重载（`-s reload`）：
 
 * **手动编译 NGINX（从 `nohup` 迁移至 Systemd）**：参考 [nginx/nginx.service](./nginx/nginx.service)（已适配 CentOS 7 / Systemd 219 单行 `ExecReload`、`LimitNOFILE` 与非 `/tmp` `PIDFile` 约束）。
-* **发行版（yum/EPEL）已有 `nginx.service`**：EPEL 默认 `ExecReload=/bin/kill -s HUP $MAINPID` 在配置有语法错误时仍返回 0；请将 [nginx/reload-check.conf](./nginx/reload-check.conf) 放置到 `/etc/systemd/system/nginx.service.d/reload-check.conf` 并执行 `systemctl daemon-reload`，确保配置异常时 `systemctl reload nginx` 同步失败并触发下游 `cert.rollback`。
+* **发行版（yum/EPEL）已有 `nginx.service`**：EPEL 默认 `ExecReload=/bin/kill -s HUP $MAINPID` 在配置有语法错误时仍返回 0；请将 [nginx/reload-check.conf](./nginx/reload-check.conf) 放置到 `/etc/systemd/system/nginx.service.d/reload-check.conf` 并执行 `systemctl daemon-reload`，确保配置异常时 `systemctl reload nginx` 同步失败并触发 `cert.deploy` 锁内自动回滚。

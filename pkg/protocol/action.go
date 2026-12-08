@@ -14,7 +14,7 @@ func IsSysAction(action string) bool {
 }
 
 // ValidateActionName validates that action is a well-formed, explicit action identifier
-// (e.g. "cert.deploy" or "nginx.reload"), rejecting bare module names and wildcards.
+// (e.g. "cert.deploy" or "cert.challenge.mount"), rejecting bare module names and wildcards.
 func ValidateActionName(action string) error {
 	a := strings.TrimSpace(action)
 	if a == "" {

@@ -79,12 +79,8 @@ func (c *ControlClient) Poll(ctx context.Context, creds Credentials, req protoco
 }
 
 // Ack reports task execution outcome back to romdal-control.
-func (c *ControlClient) Ack(ctx context.Context, creds Credentials, req protocol.AckRequest) (*protocol.AckResponse, error) {
-	var resp protocol.AckResponse
-	if err := c.doJSON(ctx, http.MethodPost, "/agent/v1/ack", creds.NodeID, creds.NodeToken, req, &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
+func (c *ControlClient) Ack(ctx context.Context, creds Credentials, req protocol.AckRequest) error {
+	return c.doJSON(ctx, http.MethodPost, "/agent/v1/ack", creds.NodeID, creds.NodeToken, req, nil)
 }
 
 // GetRelease fetches signed release metadata.

@@ -49,8 +49,7 @@ romdal/
 │   │   ├── helper/                     # 特权侧实现：策略分层加载、安全文件/证书落盘、内存态防 TOCTOU 自更新与健康门禁
 │   │   └── sysmod/                     # 内置系统模块 (sys.mode, sys.upgrade)
 │   └── modules/                        # 业务扩展模块目录
-│       ├── cert/                       # 证书轮换模块 (cert.challenge.mount, cert.deploy, cert.rollback, cert.challenge.cleanup)
-│       └── nginx/                      # Nginx 服务模块 (nginx.reload)
+│       └── cert/                       # 证书轮换模块 (cert.challenge.mount, cert.deploy, cert.challenge.cleanup)
 └── deploy/
     ├── systemd/
     │   ├── romdal-agent.service        # Systemd 219 兼容单元（PermissionsStartOnly=true + 无 ProtectSystem=full）
@@ -164,7 +163,7 @@ romdal ALL=(root) NOPASSWD: /usr/local/libexec/romdal-helper ""
 * 领域深校验、防符号链接与原子落盘：
   * 文件名防路径穿越：`name != ""`、`name != "." && name != ".."`、`filepath.Base(name) == name`、不含 `/` 及空字节，且严格匹配程序内置正则白名单（`^[a-zA-Z0-9_-]{8,128}$`）。
   * 防符号链接与文件描述符级权限控制：落盘路径校验父目录及目标文件，使用 `O_NOFOLLOW`、`Lstat` 及文件描述符级 `fchmod`/`fchown`/`fsync` + `rename`；私钥临时文件在创建打开瞬间即指定 `0600` 权限，避免任何微秒级权限暴露。
-  * 证书校验与版本化原子切换（`cert.deploy` 与 `cert.rollback`）：使用 `crypto/x509` 与 `crypto/tls.X509KeyPair` 解析证书链，验证证书合法性、公钥与传入私钥严格匹配，且叶证书 SAN（`DNSNames`）覆盖请求域名及策略声明的全部 `domains`（否则返回 `ERR_CERT_DOMAIN_MISMATCH`）。通过 `<cert_dir>/.deploy.lock`（`flock`）串行化同站点并发部署；在 `<cert_dir>/versions/.staging-<pid>-<rand>`（`0700`）中以 `O_CREATE|O_EXCL|O_NOFOLLOW` 写入证书（`0644`）与私钥（`0600`）并设置属主后原子 `rename` 为不可变版本目录 `<cert_dir>/versions/<N>`；随后通过临时软链 + 单次 `rename(2)` 原子切换 `versions/current -> <N>`，并在 `<cert_dir>/` 根目录维护静态相对软链（`fullchain.pem -> versions/current/fullchain.pem`、`privkey.pem -> versions/current/privkey.pem`）。历史成功版本全部保留不自动清理；服务重载职责解耦至独立的 `nginx.reload` 任务，并在控制面通过线性链式编排（`on_success` / `on_failure`）衔接 `cert.rollback` 补偿回退。
+  * 证书校验、版本化原子切换与重载回滚（`cert.deploy`）：使用 `crypto/x509` 与 `crypto/tls.X509KeyPair` 解析证书链，验证证书合法性、公钥与传入私钥严格匹配，且叶证书 SAN（`DNSNames`）覆盖请求域名及策略声明的全部 `domains`（否则返回 `ERR_CERT_DOMAIN_MISMATCH`）。通过 `<cert_dir>/.deploy.lock`（`flock`）串行化同站点并发部署；在 `<cert_dir>/versions/.staging-<pid>-<rand>`（`0700`）中以 `O_CREATE|O_EXCL|O_NOFOLLOW` 写入证书（`0644`）与私钥（`0600`）并设置属主后原子 `rename` 为不可变版本目录 `<cert_dir>/versions/<N>`；随后通过临时软链 + 单次 `rename(2)` 原子切换 `versions/current -> <N>`，并在 `<cert_dir>/` 根目录维护静态相对软链（`fullchain.pem -> versions/current/fullchain.pem`、`privkey.pem -> versions/current/privkey.pem`）。保持 `.deploy.lock` 期间固定执行 `/usr/bin/systemctl reload nginx`（无 Shell，30s 超时）；若重载失败则在锁内自动将 `versions/current` 回退至上一版本（首次部署同步清理根目录软链）并删除失败版本目录 `versions/<N>`，返回 `ERR_NGINX_RELOAD_FAILED`。历史成功版本全部保留不自动清理。
   * 安全清理（`cert.challenge.cleanup`）：执行 `Lstat` 确认目标为普通文件（拒绝符号链接与目录）后安全删除。
 
 ---
@@ -215,7 +214,7 @@ romdal ALL=(root) NOPASSWD: /usr/local/libexec/romdal-helper ""
 * 核心表：
   * `nodes`：`node_id` (PK), `hostname`, `token_hash`, `status` (`ACTIVE`/`REVOKED`), `capabilities_json`, `config_json`, `current_mode` (`cruise`/`burst`), `agent_version`, `last_seen_at`, `created_at`
   * `bootstrap_tokens`：`token_hash` (PK), `action` (`install`/`reenroll`/`revoke`/`uninstall`), `target_node_id`, `tags_json`, `config_json`, `expires_at`, `used_at`, `created_at`
-  * `tasks`：`task_id` (PK), `node_id`, `task_type`, `priority` (INT, `sys.*`=100, 业务任务=0), `remote_params_json`, `result_json`, `status` (`WAITING`/`PENDING`/`DISPATCHED`/`ACKED`/`DEAD_LETTER`/`CANCELLED`), `chain_id`, `parent_task_id`, `trigger_on` (`on_success`/`on_failure`), `retry_count`, `last_error`, `created_at`, `dispatched_at`, `acked_at`
+  * `tasks`：`task_id` (PK), `node_id`, `task_type`, `priority` (INT, `sys.*`=100, 业务任务=0), `remote_params_json`, `result_json`, `status` (`PENDING`/`DISPATCHED`/`ACKED`/`DEAD_LETTER`/`CANCELLED`), `retry_count`, `last_error`, `created_at`, `dispatched_at`, `acked_at`
   * `outbox_events`：`event_id` (PK), `event_type`, `payload_json`, `delivery_status` (`PENDING`/`DELIVERED`/`FAILED`), `retry_count`, `next_retry_at`, `created_at`
   * `releases`：`version` (PK), `bundle_url`, `bundle_path`, `bundle_sha256`, `manifest_json`, `signature_pem`, `created_at`
 * 敏感凭据终态脱敏：任务进入终态（`ACKED`、`DEAD_LETTER`、`CANCELLED`）时，自动将 `tasks.remote_params_json` 中的 `private_key_pem` 替换为 `"[REDACTED]"`，避免私钥长期滞留数据库。
@@ -224,7 +223,7 @@ romdal ALL=(root) NOPASSWD: /usr/local/libexec/romdal-helper ""
 * 投递校验与模式协同：上层控制台调用 `POST /api/v1/tasks` 投递任务时，控制面生成唯一 `task_id`，检查节点 `ACTIVE` 状态及 `capabilities_json`（`sys.*` 对所有活跃节点放行；业务动作检查 `enabled_actions` 是否包含该动作，对 `cert.*` 动作还检查 `resources.cert` 是否匹配目标 `domain`，精确优先并支持单级通配符回退）；若 `auto_burst=true` 且节点处于 `cruise`，同事务在队首插入高优先级（`priority=100`）的 `sys.mode(burst)` 指令，同时 `poll` 响应也可携带 `desired_mode` 提示。
 * 北向按域名发现：`GET /api/v1/nodes?domain=<domain>` 支持上层控制台直接按域名筛选具备对应能力且处于 `ACTIVE` 状态的节点。
 * 优先级拉取与挂起任务即时重投：`POST /agent/v1/poll` 按 `priority DESC, created_at ASC` 领取未终态任务（`status IN ('PENDING', 'DISPATCHED')`），控制面不设租约锁与重试上限；配合宿主机 `flock` 单实例约束与 Agent 7 天 Executed Journal，保证网络丢包或节点重启下不丢任务、不重复执行，且 Ack 丢包后下一次轮询即可立即补发。
-* 任务状态流转、链式编排与 Outbox：任务重试计数与 DLQ 判定完全由 Agent 侧 `max_task_retries` 主导。`POST /api/v1/tasks` 支持递归 `on_success` / `on_failure` 线性链式编排（预检全链能力后单事务入库，子任务初始为 `WAITING`）。`Ack` 上报 `SUCCEEDED` 转 `ACKED`（发 `task.acked`，同事务激活 `on_success` 子任务并级联取消 `on_failure` 分支）、`RETRYING` 保持 `DISPATCHED` 仅更新 `retry_count` 与 `last_error`（不发 Webhook）、`TERMINAL_FAILED` 转 `DEAD_LETTER`（发 `task.dead_letter`，同事务激活 `on_failure` 补偿任务并通过 `AckResponse.desired_mode="burst"` 保持节点处于爆发模式，同时级联取消 `on_success` 分支）。终态更新与 `outbox_events` 写入在同一 SQLite 事务内完成，后台协程按指数退避推送至控制台 Webhook。
+* 任务状态流转与 Outbox：控制面仅负责单任务下发与状态流转，任务编排由上层 Spring Boot 控制台通过北向 API 与 Webhook 异步事件统一驱动；任务重试计数与 DLQ 判定完全由 Agent 侧 `max_task_retries` 主导。`Ack` 上报 `SUCCEEDED` 转 `ACKED`（发 `task.acked`）、`RETRYING` 保持 `DISPATCHED` 仅更新 `retry_count` 与 `last_error`（不发 Webhook）、`TERMINAL_FAILED` 转 `DEAD_LETTER`（发 `task.dead_letter`）。终态更新与 `outbox_events` 写入在同一 SQLite 事务内完成，后台协程按指数退避推送至控制台 Webhook。
 
 4. 南北向 REST API 契约与内建制品托管：
 * 南向节点端点（`southbound`）：
@@ -235,7 +234,7 @@ romdal ALL=(root) NOPASSWD: /usr/local/libexec/romdal-helper ""
 * 北向管理端点（`northbound`）：
   * `POST /api/v1/bootstrap-tokens`
   * `GET /api/v1/nodes`、`GET /api/v1/nodes/{node_id}`、`POST /api/v1/nodes/{node_id}/reenroll-tokens`、`POST /api/v1/nodes/{node_id}/revoke`、`POST /api/v1/nodes/{node_id}/mode`
-  * `POST /api/v1/tasks`、`GET /api/v1/tasks/{task_id}`、`POST /api/v1/tasks/{task_id}/cancel`、`GET /api/v1/task-chains/{chain_id}`
+  * `POST /api/v1/tasks`、`GET /api/v1/tasks/{task_id}`、`POST /api/v1/tasks/{task_id}/cancel`
   * `POST /api/v1/releases`
   * `GET /healthz`
 * 引导与宿主机清理端点（`bootstrap`，一次性令牌鉴权）：
@@ -255,21 +254,12 @@ romdal ALL=(root) NOPASSWD: /usr/local/libexec/romdal-helper ""
 2. `cert.deploy`
 * `remote_params`：`domain`（`role:"lookup_key"`）、`fullchain_pem`、`private_key_pem`
 * `local_policy`：`domains`、`cert_dir`、`cert_owner`
-* 动作：解析验证 X.509 证书链、私钥匹配性及叶证书 SAN 对请求域名与策略全部 `domains` 的覆盖；在 `<cert_dir>/versions/<N>/` 中不可变写入证书（`0644`）与私钥（`0600`），通过单次 `rename(2)` 原子切换 `versions/current -> <N>` 并维护根目录静态相对软链（保留历史成功版本）。
+* 动作：解析验证 X.509 证书链、私钥匹配性及叶证书 SAN 对请求域名与策略全部 `domains` 的覆盖；在 `<cert_dir>/versions/<N>/` 中不可变写入证书（`0644`）与私钥（`0600`），通过单次 `rename(2)` 原子切换 `versions/current -> <N>` 并维护根目录静态相对软链（保留历史成功版本）；随后在 `.deploy.lock` 锁内固定执行 `/usr/bin/systemctl reload nginx`（无 Shell，30s 超时），失败则自动回退 `versions/current` 并清理本次失败版本目录，返回 `ERR_NGINX_RELOAD_FAILED`。
 
-3. `cert.rollback`
-* `remote_params`：`domain`（`role:"lookup_key"`）、`target_version`（可选）
-* `local_policy`：`domains`、`cert_dir`
-* 动作：加 `.deploy.lock` 原子将 `versions/current` 切回指定版本或上一历史版本（保留全部版本目录供审计；无可用版本返回 `ERR_ROLLBACK_UNAVAILABLE`）。
-
-4. `cert.challenge.cleanup`
+3. `cert.challenge.cleanup`
 * `remote_params`：`domain`（`role:"lookup_key"`，非通配符）、`file_name`
 * `local_policy`：`domains`、`challenge_dir`
 * 动作：校验路径合法性并 `Lstat` 确认目标为普通文件（非符号链接/目录）后安全删除 `challenge_dir/file_name` 下的过期验证文件。
-
-5. `nginx.reload`（`modules/nginx`）
-* `remote_params`：空（拒绝任何未知参数）
-* 动作：直接执行 `/usr/bin/systemctl reload nginx`（无 Shell 注入，带 30s 超时），由目标机标准化的 `nginx.service` `ExecReload` 负责配置预检（`-t`）与优雅重载（`-s reload`），失败返回 `ERR_NGINX_RELOAD_FAILED`。
 
 ---
 

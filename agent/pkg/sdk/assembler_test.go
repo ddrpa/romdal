@@ -96,7 +96,7 @@ func (m *testModule) Actions() map[string]HandlerFunc {
 func TestRegistryActionLevelFilteringAndForce(t *testing.T) {
 	reg := NewRegistry([]string{"cert.deploy"})
 	sysMod := &testModule{name: "sys", actions: []string{"sys.mode", "sys.upgrade"}}
-	certMod := &testModule{name: "cert", actions: []string{"cert.challenge.mount", "cert.deploy", "cert.rollback"}}
+	certMod := &testModule{name: "cert", actions: []string{"cert.challenge.mount", "cert.deploy", "cert.challenge.cleanup"}}
 
 	if err := reg.RegisterModule(sysMod, true); err != nil {
 		t.Fatalf("RegisterModule(sys, force=true) failed: %v", err)
@@ -117,8 +117,8 @@ func TestRegistryActionLevelFilteringAndForce(t *testing.T) {
 	if _, ok := reg.Lookup("cert.challenge.mount"); ok {
 		t.Fatal("expected disabled cert.challenge.mount NOT to be registered")
 	}
-	if _, ok := reg.Lookup("cert.rollback"); ok {
-		t.Fatal("expected disabled cert.rollback NOT to be registered")
+	if _, ok := reg.Lookup("cert.challenge.cleanup"); ok {
+		t.Fatal("expected disabled cert.challenge.cleanup NOT to be registered")
 	}
 
 	got := reg.RegisteredBusinessActions()
@@ -145,25 +145,25 @@ func (s *stubBridge) Call(_ context.Context, _ protocol.IPCRequest) (*protocol.I
 }
 
 func TestCallHelper(t *testing.T) {
-	if _, err := CallHelper(context.Background(), TaskContext{TaskID: "t1"}, "nginx.reload", nil); err == nil {
+	if _, err := CallHelper(context.Background(), TaskContext{TaskID: "t1"}, "cert.deploy", nil); err == nil {
 		t.Fatal("expected error when bridge is nil")
 	}
 	if _, err := CallHelper(context.Background(), TaskContext{
 		TaskID: "t1",
 		Bridge: &stubBridge{err: errors.New("pipe broken")},
-	}, "nginx.reload", nil); err == nil {
+	}, "cert.deploy", nil); err == nil {
 		t.Fatal("expected error when bridge fails")
 	}
 	if _, err := CallHelper(context.Background(), TaskContext{
 		TaskID: "t1",
 		Bridge: &stubBridge{resp: &protocol.IPCResponse{OK: false, ErrorCode: protocol.ErrNginxReloadFailed, ErrorMessage: "bad"}},
-	}, "nginx.reload", nil); err == nil {
+	}, "cert.deploy", nil); err == nil {
 		t.Fatal("expected error when IPCResponse.OK is false")
 	}
 	out, err := CallHelper(context.Background(), TaskContext{
 		TaskID: "t1",
 		Bridge: &stubBridge{resp: &protocol.IPCResponse{OK: true, Data: json.RawMessage(`{"reloaded":true}`)}},
-	}, "nginx.reload", nil)
+	}, "cert.deploy", nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}

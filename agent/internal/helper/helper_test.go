@@ -285,7 +285,7 @@ func TestValidateFilenameBuiltInOnly(t *testing.T) {
 	}
 }
 
-func TestCertDeployAndRollback(t *testing.T) {
+func TestCertDeployWithReloadAndAutoRollback(t *testing.T) {
 	cfg, root := setupTestHelperConfig(t)
 	cert1, key1 := generateTestCertAndKey(t, "site-a.example.com")
 	cert2, key2 := generateTestCertAndKey(t, "site-a.example.com")
@@ -298,21 +298,27 @@ func TestCertDeployAndRollback(t *testing.T) {
 	rootCertLink := filepath.Join(certDir, "fullchain.pem")
 	rootKeyLink := filepath.Join(certDir, "privkey.pem")
 
-	// 1. Reject mismatched cert & key, and reject remote injection of local-only fields.
-	mismatch := callIPC(cfg, protocol.ActionCertDeploy, map[string]any{
+	// 1. Reject mismatched cert & key and remote injection of local-only fields before touching disk or reloading.
+	reloadCalls := 0
+	cfgCount := cfg
+	cfgCount.NginxReloadRunner = func() error {
+		reloadCalls++
+		return nil
+	}
+	mismatch := callIPC(cfgCount, protocol.ActionCertDeploy, map[string]any{
 		"domain":          "site-a.example.com",
 		"fullchain_pem":   cert1,
 		"private_key_pem": key2,
 	})
-	if mismatch.OK || mismatch.ErrorCode != protocol.ErrCertKeyMismatch {
-		t.Fatalf("expected ERR_CERT_KEY_MISMATCH, got %+v", mismatch)
+	if mismatch.OK || mismatch.ErrorCode != protocol.ErrCertKeyMismatch || reloadCalls != 0 {
+		t.Fatalf("expected ERR_CERT_KEY_MISMATCH with 0 reload calls, got %+v (calls=%d)", mismatch, reloadCalls)
 	}
 	if _, err := os.Stat(versionsDir); !os.IsNotExist(err) {
 		t.Fatalf("expected versionsDir not to exist on cert/key mismatch")
 	}
 
 	for _, illegalField := range []string{"domains", "cert_dir", "cert_owner"} {
-		illegal := callIPC(cfg, protocol.ActionCertDeploy, map[string]any{
+		illegal := callIPC(cfgCount, protocol.ActionCertDeploy, map[string]any{
 			"domain":          "site-a.example.com",
 			"fullchain_pem":   cert1,
 			"private_key_pem": key1,
@@ -323,46 +329,47 @@ func TestCertDeployAndRollback(t *testing.T) {
 		}
 	}
 
-	// 2. Rollback before any deploy returns ERR_ROLLBACK_UNAVAILABLE.
-	noDeployRB := callIPC(cfg, protocol.ActionCertRollback, map[string]any{
-		"domain": "site-a.example.com",
+	// 2. First deploy fails on nginx reload -> auto-cleans versions/1, current, and root symlinks.
+	cfgFailFirst := cfg
+	cfgFailFirst.NginxReloadRunner = func() error {
+		return errors.New("nginx -t failed: syntax error")
+	}
+	firstFail := callIPC(cfgFailFirst, protocol.ActionCertDeploy, map[string]any{
+		"domain":          "site-a.example.com",
+		"fullchain_pem":   cert1,
+		"private_key_pem": key1,
 	})
-	if noDeployRB.OK || noDeployRB.ErrorCode == "" {
-		t.Fatalf("expected rollback before deploy to fail, got %+v", noDeployRB)
+	if firstFail.OK || firstFail.ErrorCode != protocol.ErrNginxReloadFailed {
+		t.Fatalf("expected ERR_NGINX_RELOAD_FAILED on first deploy reload failure, got %+v", firstFail)
+	}
+	for _, p := range []string{filepath.Join(versionsDir, "1"), currentLink, rootCertLink, rootKeyLink} {
+		if _, err := os.Lstat(p); !os.IsNotExist(err) {
+			t.Fatalf("expected %s to be rolled back/removed after initial reload failure, err=%v", p, err)
+		}
 	}
 
-	// 3. Deploy v1 -> rollback fails with ERR_ROLLBACK_UNAVAILABLE and leaves v1 intact.
+	// 3. Deploy v1, v2, v3 sequentially; verify reload invoked each time and all 3 versions retained.
 	var deployChownPaths []string
 	var deployChownOwners []string
+	reloadCalls = 0
 	cfgDeploy := cfg
 	cfgDeploy.ChownFunc = func(f *os.File, owner string) error {
 		deployChownPaths = append(deployChownPaths, f.Name())
 		deployChownOwners = append(deployChownOwners, owner)
 		return nil
 	}
-
-	r1 := callIPC(cfgDeploy, protocol.ActionCertDeploy, map[string]any{
-		"domain":          "site-a.example.com",
-		"fullchain_pem":   cert1,
-		"private_key_pem": key1,
-	})
-	if !r1.OK {
-		t.Fatalf("deploy v1 failed: %+v", r1)
-	}
-	rbV1 := callIPC(cfg, protocol.ActionCertRollback, map[string]any{
-		"domain": "site-a.example.com",
-	})
-	if rbV1.OK || rbV1.ErrorCode != protocol.ErrRollbackUnavailable {
-		t.Fatalf("expected ERR_ROLLBACK_UNAVAILABLE at v1, got %+v", rbV1)
+	cfgDeploy.NginxReloadRunner = func() error {
+		reloadCalls++
+		return nil
 	}
 
-	// 4. Deploy v2 and v3 sequentially; verify all 3 versions retained.
 	for _, p := range []struct {
 		ver  int
 		prev int
 		cert string
 		key  string
 	}{
+		{1, 0, cert1, key1},
 		{2, 1, cert2, key2},
 		{3, 2, cert3, key3},
 	} {
@@ -384,15 +391,19 @@ func TestCertDeployAndRollback(t *testing.T) {
 			VersionDir      string   `json:"version_dir"`
 			CertPath        string   `json:"cert_path"`
 			KeyPath         string   `json:"key_path"`
+			Reloaded        bool     `json:"reloaded"`
 		}
 		if err := json.Unmarshal(resp.Data, &out); err != nil {
 			t.Fatalf("unmarshal response v%d: %v", p.ver, err)
 		}
 		if out.Domain != "site-a.example.com" || len(out.MatchedDomains) != 1 || out.MatchedDomains[0] != "site-a.example.com" ||
 			out.Version != p.ver || out.PreviousVersion != p.prev || out.CertDir != certDir || out.CurrentLink != currentLink ||
-			out.VersionDir != filepath.Join(versionsDir, fmt.Sprintf("%d", p.ver)) || out.CertPath != rootCertLink || out.KeyPath != rootKeyLink {
+			out.VersionDir != filepath.Join(versionsDir, fmt.Sprintf("%d", p.ver)) || out.CertPath != rootCertLink || out.KeyPath != rootKeyLink || !out.Reloaded {
 			t.Fatalf("unexpected deploy output for v%d: %+v", p.ver, out)
 		}
+	}
+	if reloadCalls != 3 {
+		t.Fatalf("expected 3 reload calls for 3 deploys, got %d", reloadCalls)
 	}
 
 	for _, o := range deployChownOwners {
@@ -425,50 +436,30 @@ func TestCertDeployAndRollback(t *testing.T) {
 		}
 	}
 
-	// 5. Auto rollback from v3 -> v2 (retains v3 directory for audit).
-	rbAuto := callIPC(cfg, protocol.ActionCertRollback, map[string]any{
-		"domain": "site-a.example.com",
+	// 4. Subsequent deploy (v3 -> v4) fails on nginx reload -> rolls back current -> 3 and deletes failed v4.
+	cfgFailNext := cfgDeploy
+	cfgFailNext.NginxReloadRunner = func() error {
+		return errors.New("nginx -t failed on v4")
+	}
+	failV4 := callIPC(cfgFailNext, protocol.ActionCertDeploy, map[string]any{
+		"domain":          "site-a.example.com",
+		"fullchain_pem":   cert4,
+		"private_key_pem": key4,
 	})
-	if !rbAuto.OK {
-		t.Fatalf("auto rollback 3->2 failed: %+v", rbAuto)
+	if failV4.OK || failV4.ErrorCode != protocol.ErrNginxReloadFailed {
+		t.Fatalf("expected ERR_NGINX_RELOAD_FAILED on v4 reload failure, got %+v", failV4)
 	}
-	if target, err := os.Readlink(currentLink); err != nil || target != "2" {
-		t.Fatalf("expected versions/current -> 2, got %q (err=%v)", target, err)
+	if target, err := os.Readlink(currentLink); err != nil || target != "3" {
+		t.Fatalf("expected versions/current -> 3 after rollback, got %q (err=%v)", target, err)
 	}
-	if got, _ := os.ReadFile(rootCertLink); string(got) != cert2 {
-		t.Fatal("reading via root cert symlink did not return v2 cert after rollback")
+	if got, _ := os.ReadFile(rootCertLink); string(got) != cert3 {
+		t.Fatal("reading via root cert symlink did not return v3 cert after auto-rollback")
 	}
-	if _, err := os.Stat(filepath.Join(versionsDir, "3", "fullchain.pem")); err != nil {
-		t.Fatalf("expected v3 directory to be preserved after rollback: %v", err)
+	if _, err := os.Lstat(filepath.Join(versionsDir, "4")); !os.IsNotExist(err) {
+		t.Fatalf("expected failed version 4 dir to be removed after rollback, err=%v", err)
 	}
 
-	// 6. Explicit target_version=1 rollback, idempotent repeat, and non-existent target_version=99.
-	rbExplicit := callIPC(cfg, protocol.ActionCertRollback, map[string]any{
-		"domain":         "site-a.example.com",
-		"target_version": 1,
-	})
-	if !rbExplicit.OK {
-		t.Fatalf("explicit rollback to v1 failed: %+v", rbExplicit)
-	}
-	if target, err := os.Readlink(currentLink); err != nil || target != "1" {
-		t.Fatalf("expected versions/current -> 1, got %q (err=%v)", target, err)
-	}
-	rbIdem := callIPC(cfg, protocol.ActionCertRollback, map[string]any{
-		"domain":         "site-a.example.com",
-		"target_version": 1,
-	})
-	if !rbIdem.OK {
-		t.Fatalf("idempotent rollback to v1 failed: %+v", rbIdem)
-	}
-	rbMissing := callIPC(cfg, protocol.ActionCertRollback, map[string]any{
-		"domain":         "site-a.example.com",
-		"target_version": 99,
-	})
-	if rbMissing.OK || rbMissing.ErrorCode != protocol.ErrRollbackUnavailable {
-		t.Fatalf("expected ERR_ROLLBACK_UNAVAILABLE for version 99, got %+v", rbMissing)
-	}
-
-	// 7. Next deploy after rollback allocates version 4 (maxVersion + 1).
+	// 5. Next successful deploy after rollback allocates version 4 and resolves to cert4.
 	ok4 := callIPC(cfgDeploy, protocol.ActionCertDeploy, map[string]any{
 		"domain":          "site-a.example.com",
 		"fullchain_pem":   cert4,
@@ -483,37 +474,13 @@ func TestCertDeployAndRollback(t *testing.T) {
 	if got, _ := os.ReadFile(rootCertLink); string(got) != cert4 {
 		t.Fatal("expected root cert symlink to resolve to v4")
 	}
-}
 
-func TestNginxReload(t *testing.T) {
-	cfg, _ := setupTestHelperConfig(t)
-
-	// 1. Success path.
-	calls := 0
-	cfgOK := cfg
-	cfgOK.NginxReloadRunner = func() error {
-		calls++
-		return nil
-	}
-	resp := callIPC(cfgOK, protocol.ActionNginxReload, map[string]any{})
-	if !resp.OK || calls != 1 {
-		t.Fatalf("expected nginx.reload to succeed once, resp=%+v calls=%d", resp, calls)
-	}
-
-	// 2. Failure returns ERR_NGINX_RELOAD_FAILED.
-	cfgFail := cfg
-	cfgFail.NginxReloadRunner = func() error {
-		return errors.New("nginx -t failed: syntax error")
-	}
-	failResp := callIPC(cfgFail, protocol.ActionNginxReload, nil)
-	if failResp.OK || failResp.ErrorCode != protocol.ErrNginxReloadFailed {
-		t.Fatalf("expected ERR_NGINX_RELOAD_FAILED, got %+v", failResp)
-	}
-
-	// 3. Unknown remote parameter rejected with ERR_INVALID_REQUEST.
-	badResp := callIPC(cfgOK, protocol.ActionNginxReload, map[string]any{"command": "rm -rf /"})
-	if badResp.OK || badResp.ErrorCode != protocol.ErrInvalidRequest {
-		t.Fatalf("expected ERR_INVALID_REQUEST for extra param, got %+v", badResp)
+	// 6. Removed IPC actions cert.rollback and nginx.reload return ERR_INVALID_REQUEST.
+	for _, removed := range []string{"cert.rollback", "nginx.reload"} {
+		resp := callIPC(cfg, removed, map[string]any{})
+		if resp.OK || resp.ErrorCode != protocol.ErrInvalidRequest {
+			t.Fatalf("expected ERR_INVALID_REQUEST for removed action %q, got %+v", removed, resp)
+		}
 	}
 }
 

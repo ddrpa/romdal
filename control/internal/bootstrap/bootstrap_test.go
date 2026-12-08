@@ -83,9 +83,9 @@ func TestValidateConfigAndOptions(t *testing.T) {
 	}
 
 	if err := ValidateInstallConfig(protocol.BootstrapConfig{
-		EnabledActions: []string{protocol.ActionNginxReload},
+		EnabledActions: []string{"custom.noop"},
 	}); err != nil {
-		t.Fatalf("expected nginx-only install config without policies to pass, got %v", err)
+		t.Fatalf("expected non-cert install config without policies to pass, got %v", err)
 	}
 
 	// Reject non-list cert schema, missing/empty domains, invalid domain, and cross-file duplicate domains.

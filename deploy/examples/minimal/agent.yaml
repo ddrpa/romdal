@@ -17,5 +17,4 @@ control_url: "https://control.example.com"
 enabled_actions:
   - cert.challenge.mount
   - cert.deploy
-  - cert.rollback
   - cert.challenge.cleanup

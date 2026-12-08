@@ -14,7 +14,6 @@ import (
 
 	"romdal/agent/internal/sysmod"
 	"romdal/agent/modules/cert"
-	"romdal/agent/modules/nginx"
 	"romdal/agent/pkg/sdk"
 	"romdal/pkg/logging"
 	"romdal/pkg/protocol"
@@ -25,7 +24,7 @@ import (
 type ControlAPI interface {
 	Enroll(ctx context.Context, req protocol.EnrollRequest) (*protocol.EnrollResponse, error)
 	Poll(ctx context.Context, creds Credentials, req protocol.PollRequest) (*protocol.PollResponse, error)
-	Ack(ctx context.Context, creds Credentials, req protocol.AckRequest) (*protocol.AckResponse, error)
+	Ack(ctx context.Context, creds Credentials, req protocol.AckRequest) error
 	GetRelease(ctx context.Context, creds Credentials, version string) (*protocol.ReleaseMetadata, error)
 	DownloadReleaseBundle(ctx context.Context, creds Credentials, version, bundleURL, destPath string) error
 }
@@ -73,9 +72,6 @@ func NewEngine(cfg Config, api ControlAPI, br sdk.BridgeCaller, logger *logging.
 
 	// Register optional business modules gated per action by enabled_actions.
 	if err := e.registry.RegisterModule(cert.NewModule(), false); err != nil {
-		return nil, err
-	}
-	if err := e.registry.RegisterModule(nginx.NewModule(), false); err != nil {
 		return nil, err
 	}
 
@@ -240,14 +236,11 @@ func (e *Engine) RunOnce(ctx context.Context) error {
 			Result: "REPLAY_ACK",
 			Msg:    "task already in executed journal; re-sending ack",
 		})
-		ackResp, err := e.api.Ack(ctx, creds, rec.Ack)
-		if err != nil {
+		if err := e.api.Ack(ctx, creds, rec.Ack); err != nil {
 			_ = SaveState(e.cfg.StateDir, e.state)
 			return err
 		}
-		if ackResp != nil && ackResp.DesiredMode == protocol.ModeBurst {
-			e.applyMode(protocol.ModeBurst)
-		} else if rec.Ack.Status == protocol.AckTerminalFailed {
+		if rec.Ack.Status == protocol.AckTerminalFailed {
 			e.applyMode(protocol.ModeCruise)
 		}
 		return SaveState(e.cfg.StateDir, e.state)
@@ -305,7 +298,7 @@ func (e *Engine) executeTask(ctx context.Context, creds Credentials, task protoc
 		CompletedAt: e.nowFunc().UTC(),
 	}
 
-	if ackResp, err := e.api.Ack(ctx, creds, ackReq); err != nil {
+	if err := e.api.Ack(ctx, creds, ackReq); err != nil {
 		e.logger.Log(logging.Entry{
 			Level:     logging.LevelWarn,
 			TaskID:    task.TaskID,
@@ -314,8 +307,6 @@ func (e *Engine) executeTask(ctx context.Context, creds Credentials, task protoc
 			ErrorCode: protocol.ErrInternal,
 			Msg:       fmt.Sprintf("ack delivery failed (cached in journal): %v", err),
 		})
-	} else if ackResp != nil && ackResp.DesiredMode == protocol.ModeBurst {
-		e.applyMode(protocol.ModeBurst)
 	}
 }
 
@@ -354,8 +345,7 @@ func (e *Engine) recordFailureAndAck(ctx context.Context, creds Credentials, tas
 		ErrorCode:  errCode,
 		Msg:        errMsg,
 	})
-	ackResp, err := e.api.Ack(ctx, creds, ackReq)
-	if err != nil {
+	if err := e.api.Ack(ctx, creds, ackReq); err != nil {
 		e.logger.Log(logging.Entry{
 			Level:     logging.LevelWarn,
 			TaskID:    task.TaskID,
@@ -364,10 +354,6 @@ func (e *Engine) recordFailureAndAck(ctx context.Context, creds Credentials, tas
 			ErrorCode: protocol.ErrInternal,
 			Msg:       fmt.Sprintf("ack delivery failed: %v", err),
 		})
-		return
-	}
-	if ackResp != nil && ackResp.DesiredMode == protocol.ModeBurst {
-		e.applyMode(protocol.ModeBurst)
 		return
 	}
 	if ackStatus == protocol.AckTerminalFailed {

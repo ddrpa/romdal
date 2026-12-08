@@ -25,20 +25,11 @@ const (
 type TaskStatus string
 
 const (
-	TaskStatusWaiting    TaskStatus = "WAITING"
 	TaskStatusPending    TaskStatus = "PENDING"
 	TaskStatusDispatched TaskStatus = "DISPATCHED"
 	TaskStatusAcked      TaskStatus = "ACKED"
 	TaskStatusDeadLetter TaskStatus = "DEAD_LETTER"
 	TaskStatusCancelled  TaskStatus = "CANCELLED"
-)
-
-// TaskTrigger defines the parent terminal outcome that activates a chained task.
-type TaskTrigger string
-
-const (
-	TriggerOnSuccess TaskTrigger = "on_success"
-	TriggerOnFailure TaskTrigger = "on_failure"
 )
 
 // AckStatus represents the agent execution outcome reported back to romdal-control.
@@ -56,10 +47,9 @@ const (
 	ErrPolicyNotFound     = "ERR_POLICY_NOT_FOUND"
 	ErrInvalidFilename    = "ERR_INVALID_FILENAME"
 	ErrSymlinkRejected    = "ERR_SYMLINK_REJECTED"
-	ErrCertKeyMismatch     = "ERR_CERT_KEY_MISMATCH"
-	ErrCertDomainMismatch  = "ERR_CERT_DOMAIN_MISMATCH"
-	ErrNginxReloadFailed   = "ERR_NGINX_RELOAD_FAILED"
-	ErrRollbackUnavailable = "ERR_ROLLBACK_UNAVAILABLE"
+	ErrCertKeyMismatch    = "ERR_CERT_KEY_MISMATCH"
+	ErrCertDomainMismatch = "ERR_CERT_DOMAIN_MISMATCH"
+	ErrNginxReloadFailed  = "ERR_NGINX_RELOAD_FAILED"
 	ErrSigInvalid         = "ERR_SIG_INVALID"
 	ErrDowngradeRejected  = "ERR_DOWNGRADE_REJECTED"
 	ErrHashMismatch       = "ERR_HASH_MISMATCH"
@@ -121,12 +111,6 @@ type AckRequest struct {
 	ErrorMessage string          `json:"error_message,omitempty"`
 	Result       json.RawMessage `json:"result,omitempty"`
 	DurationMS   int64           `json:"duration_ms,omitempty"`
-}
-
-// AckResponse is returned by POST /agent/v1/ack.
-type AckResponse struct {
-	OK          bool     `json:"ok"`
-	DesiredMode NodeMode `json:"desired_mode,omitempty"`
 }
 
 // ReleaseManifest describes a signed release bundle.

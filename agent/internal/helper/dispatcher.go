@@ -74,13 +74,6 @@ func ExecuteIPC(cfg Config, stdin io.Reader) protocol.IPCResponse {
 		} else {
 			data, targetKey, execErr = CertDeploy(cfg, ps, req.RemoteParams)
 		}
-	case protocol.ActionCertRollback:
-		ps, loadErr := LoadPolicies(cfg)
-		if loadErr != nil {
-			execErr = sdk.NewError(protocol.ErrInternal, loadErr.Error())
-		} else {
-			data, targetKey, execErr = CertRollback(cfg, ps, req.RemoteParams)
-		}
 	case protocol.ActionCertChallengeCleanup:
 		ps, loadErr := LoadPolicies(cfg)
 		if loadErr != nil {
@@ -88,8 +81,6 @@ func ExecuteIPC(cfg Config, stdin io.Reader) protocol.IPCResponse {
 		} else {
 			data, targetKey, execErr = CertChallengeCleanup(cfg, ps, req.RemoteParams)
 		}
-	case protocol.ActionNginxReload:
-		data, targetKey, execErr = NginxReload(cfg, req.RemoteParams)
 	default:
 		execErr = sdk.NewError(protocol.ErrInvalidRequest, fmt.Sprintf("unknown action %q", req.Action))
 	}

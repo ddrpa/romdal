@@ -70,7 +70,7 @@ func TestStoreLifecycleConcurrencyLeaseAndScrub(t *testing.T) {
 	if err != nil || env1 == nil || env1.TaskType != "sys.mode" {
 		t.Fatalf("expected sys.mode first, got %+v (err=%v)", env1, err)
 	}
-	_, _ = st.AckTask(ctx, nodeID, protocol.AckRequest{TaskID: env1.TaskID, Status: protocol.AckSucceeded})
+	_ = st.AckTask(ctx, nodeID, protocol.AckRequest{TaskID: env1.TaskID, Status: protocol.AckSucceeded})
 
 	// 4. Second poll receives cert.deploy; unacked DISPATCHED task is returned immediately on re-poll without lease wait.
 	env2, _, err := st.PollNextTask(ctx, nodeID, protocol.NodeCapabilities{
@@ -87,7 +87,7 @@ func TestStoreLifecycleConcurrencyLeaseAndScrub(t *testing.T) {
 	}
 
 	// 5. Ack SUCCEEDED (with Attempts: 3 -> RetryCount == 2) scrubs private_key_pem from tasks.remote_params_json.
-	if _, err := st.AckTask(ctx, nodeID, protocol.AckRequest{TaskID: taskRec.TaskID, Status: protocol.AckSucceeded, Attempts: 3}); err != nil {
+	if err := st.AckTask(ctx, nodeID, protocol.AckRequest{TaskID: taskRec.TaskID, Status: protocol.AckSucceeded, Attempts: 3}); err != nil {
 		t.Fatal(err)
 	}
 	doneTask, err := st.GetTask(ctx, taskRec.TaskID)
@@ -327,7 +327,7 @@ func TestStoreRetryingAndTerminalFailedAck(t *testing.T) {
 
 	// Send >5 RETRYING signals: must stay DISPATCHED, not scrub, and not dead-letter.
 	for i := 1; i <= 6; i++ {
-		if _, err := st.AckTask(ctx, nodeID, protocol.AckRequest{
+		if err := st.AckTask(ctx, nodeID, protocol.AckRequest{
 			TaskID:       taskRec.TaskID,
 			Status:       protocol.AckRetrying,
 			Attempts:     i,
@@ -337,7 +337,7 @@ func TestStoreRetryingAndTerminalFailedAck(t *testing.T) {
 			t.Fatalf("AckTask(RETRYING) failed: %v", err)
 		}
 	}
-	if _, err := st.AckTask(ctx, nodeID, protocol.AckRequest{
+	if err := st.AckTask(ctx, nodeID, protocol.AckRequest{
 		TaskID: taskRec.TaskID,
 		Status: protocol.AckStatus("FAILED"),
 	}); err == nil {
@@ -364,7 +364,7 @@ func TestStoreRetryingAndTerminalFailedAck(t *testing.T) {
 	}
 
 	// Agent sends TERMINAL_FAILED with Attempts=5 -> DEAD_LETTER + scrub + task.dead_letter outbox.
-	if _, err := st.AckTask(ctx, nodeID, protocol.AckRequest{
+	if err := st.AckTask(ctx, nodeID, protocol.AckRequest{
 		TaskID:       taskRec.TaskID,
 		Status:       protocol.AckTerminalFailed,
 		Attempts:     7,
@@ -442,139 +442,5 @@ func TestStoreSubmitTaskGeneratesUniqueTaskIDs(t *testing.T) {
 	}
 	if task1.TaskID == task2.TaskID {
 		t.Fatalf("expected distinct task IDs for repeated submissions, got %q", task1.TaskID)
-	}
-}
-
-func TestSubmitTaskChainAndLifecycle(t *testing.T) {
-	st, err := Open(filepath.Join(t.TempDir(), "romdal.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-
-	ctx := context.Background()
-	tok, _, err := st.CreateBootstrapToken(ctx, nil, time.Minute)
-	if err != nil {
-		t.Fatal(err)
-	}
-	nodeID, _, err := st.EnrollNode(ctx, protocol.EnrollRequest{
-		BootstrapToken: tok,
-		Hostname:       "web-chain",
-		Capabilities: protocol.NodeCapabilities{
-			EnabledActions: []string{protocol.ActionCertDeploy, protocol.ActionCertRollback, protocol.ActionNginxReload},
-			Resources:      map[string][]string{"cert": {"site-a.example.com"}},
-			CurrentMode:    protocol.ModeBurst,
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// 1. Happy path: cert.deploy -> on_success: nginx.reload -> on_failure: cert.rollback.
-	steps := []SubmitChainStepInput{
-		{
-			TaskType:     protocol.ActionCertDeploy,
-			RemoteParams: json.RawMessage(`{"domain":"site-a.example.com","fullchain_pem":"C","private_key_pem":"K"}`),
-			ParentIndex:  -1,
-		},
-		{
-			TaskType:     protocol.ActionNginxReload,
-			RemoteParams: json.RawMessage(`{}`),
-			ParentIndex:  0,
-			TriggerOn:    protocol.TriggerOnSuccess,
-		},
-		{
-			TaskType:     protocol.ActionCertRollback,
-			RemoteParams: json.RawMessage(`{"domain":"site-a.example.com"}`),
-			ParentIndex:  1,
-			TriggerOn:    protocol.TriggerOnFailure,
-		},
-	}
-	chainID, tasks, err := st.SubmitTaskChain(ctx, nodeID, false, steps)
-	if err != nil || chainID == "" || len(tasks) != 3 {
-		t.Fatalf("SubmitTaskChain failed: chainID=%q len=%d err=%v", chainID, len(tasks), err)
-	}
-	if tasks[0].Status != protocol.TaskStatusPending || tasks[1].Status != protocol.TaskStatusWaiting || tasks[2].Status != protocol.TaskStatusWaiting {
-		t.Fatalf("unexpected initial chain statuses: %+v", tasks)
-	}
-
-	// Only root task can be polled initially.
-	env0, _, err := st.PollNextTask(ctx, nodeID, protocol.NodeCapabilities{CurrentMode: protocol.ModeBurst})
-	if err != nil || env0 == nil || env0.TaskID != tasks[0].TaskID {
-		t.Fatalf("expected root task on first poll, got %+v err=%v", env0, err)
-	}
-	unlocked, err := st.AckTask(ctx, nodeID, protocol.AckRequest{TaskID: tasks[0].TaskID, Status: protocol.AckSucceeded})
-	if err != nil || !unlocked {
-		t.Fatalf("expected AckSucceeded to unlock nginx.reload, unlocked=%v err=%v", unlocked, err)
-	}
-
-	// Replay Ack on root still reports unlocked=true while child is PENDING.
-	replayedUnlocked, err := st.AckTask(ctx, nodeID, protocol.AckRequest{TaskID: tasks[0].TaskID, Status: protocol.AckSucceeded})
-	if err != nil || !replayedUnlocked {
-		t.Fatalf("expected replayed Ack to report unlocked=true, got %v err=%v", replayedUnlocked, err)
-	}
-
-	// Poll -> nginx.reload; Ack DEAD_LETTER -> unlocks cert.rollback!
-	env1, _, err := st.PollNextTask(ctx, nodeID, protocol.NodeCapabilities{CurrentMode: protocol.ModeBurst})
-	if err != nil || env1 == nil || env1.TaskID != tasks[1].TaskID {
-		t.Fatalf("expected nginx.reload on second poll, got %+v err=%v", env1, err)
-	}
-	unlockedRB, err := st.AckTask(ctx, nodeID, protocol.AckRequest{
-		TaskID:       tasks[1].TaskID,
-		Status:       protocol.AckTerminalFailed,
-		ErrorCode:    protocol.ErrNginxReloadFailed,
-		ErrorMessage: "nginx -t failed",
-	})
-	if err != nil || !unlockedRB {
-		t.Fatalf("expected DEAD_LETTER on nginx.reload to unlock cert.rollback, unlocked=%v err=%v", unlockedRB, err)
-	}
-
-	// Poll -> cert.rollback; Ack SUCCEEDED.
-	env2, _, err := st.PollNextTask(ctx, nodeID, protocol.NodeCapabilities{CurrentMode: protocol.ModeBurst})
-	if err != nil || env2 == nil || env2.TaskID != tasks[2].TaskID {
-		t.Fatalf("expected cert.rollback on third poll, got %+v err=%v", env2, err)
-	}
-	unlockedEnd, err := st.AckTask(ctx, nodeID, protocol.AckRequest{TaskID: tasks[2].TaskID, Status: protocol.AckSucceeded})
-	if err != nil || unlockedEnd {
-		t.Fatalf("expected final task Ack to return unlocked=false, got %v err=%v", unlockedEnd, err)
-	}
-
-	// 2. Happy path skips on_failure compensation branch; CancelTask cascades WAITING descendants.
-	chainID2, tasks2, err := st.SubmitTaskChain(ctx, nodeID, false, steps)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, _, _ = st.PollNextTask(ctx, nodeID, protocol.NodeCapabilities{CurrentMode: protocol.ModeBurst})
-	_, _ = st.AckTask(ctx, nodeID, protocol.AckRequest{TaskID: tasks2[0].TaskID, Status: protocol.AckSucceeded})
-	_, _, _ = st.PollNextTask(ctx, nodeID, protocol.NodeCapabilities{CurrentMode: protocol.ModeBurst})
-	_, _ = st.AckTask(ctx, nodeID, protocol.AckRequest{TaskID: tasks2[1].TaskID, Status: protocol.AckSucceeded})
-
-	chainList2, err := st.ListChainTasks(ctx, chainID2)
-	if err != nil || len(chainList2) != 3 {
-		t.Fatalf("ListChainTasks failed: len=%d err=%v", len(chainList2), err)
-	}
-	if chainList2[2].Status != protocol.TaskStatusCancelled {
-		t.Fatalf("expected unused on_failure compensation to be CANCELLED, got %s", chainList2[2].Status)
-	}
-
-	// 3. Cancelling root task cascades to all WAITING descendants and scrubs secrets.
-	chainID3, tasks3, err := st.SubmitTaskChain(ctx, nodeID, false, steps)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := st.CancelTask(ctx, tasks3[0].TaskID); err != nil {
-		t.Fatalf("CancelTask failed: %v", err)
-	}
-	chainList3, err := st.ListChainTasks(ctx, chainID3)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, rec := range chainList3 {
-		if rec.Status != protocol.TaskStatusCancelled {
-			t.Fatalf("expected all tasks in cancelled chain to be CANCELLED, got %s=%s", rec.TaskID, rec.Status)
-		}
-	}
-	if strings.Contains(string(chainList3[0].RemoteParams), `"K"`) {
-		t.Fatalf("expected cancelled root task secret scrubbed, got %s", string(chainList3[0].RemoteParams))
 	}
 }

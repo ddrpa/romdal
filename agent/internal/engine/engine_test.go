@@ -15,11 +15,10 @@ import (
 )
 
 type mockControlAPI struct {
-	polls      int32
-	acks       []protocol.AckRequest
-	task       *protocol.TaskEnvelope
-	ackErr     error
-	ackDesired protocol.NodeMode
+	polls  int32
+	acks   []protocol.AckRequest
+	task   *protocol.TaskEnvelope
+	ackErr error
 }
 
 func (m *mockControlAPI) Enroll(_ context.Context, _ protocol.EnrollRequest) (*protocol.EnrollResponse, error) {
@@ -31,12 +30,12 @@ func (m *mockControlAPI) Poll(_ context.Context, _ Credentials, _ protocol.PollR
 	return &protocol.PollResponse{Task: m.task, ServerTime: time.Now().UTC()}, nil
 }
 
-func (m *mockControlAPI) Ack(_ context.Context, _ Credentials, req protocol.AckRequest) (*protocol.AckResponse, error) {
+func (m *mockControlAPI) Ack(_ context.Context, _ Credentials, req protocol.AckRequest) error {
 	if m.ackErr != nil {
-		return nil, m.ackErr
+		return m.ackErr
 	}
 	m.acks = append(m.acks, req)
-	return &protocol.AckResponse{OK: true, DesiredMode: m.ackDesired}, nil
+	return nil
 }
 
 func (m *mockControlAPI) GetRelease(_ context.Context, _ Credentials, _ string) (*protocol.ReleaseMetadata, error) {
@@ -250,50 +249,6 @@ func TestEngineAckFailureStaysBurstAndReplays(t *testing.T) {
 	st, _ = LoadState(stateDir)
 	if st.Mode != protocol.ModeCruise {
 		t.Fatalf("expected transition to cruise after replayed TERMINAL_FAILED succeeds, got %s", st.Mode)
-	}
-}
-
-func TestEngineKeepsBurstWhenAckUnlocksCompensation(t *testing.T) {
-	stateDir := t.TempDir()
-	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
-	cfg := Config{
-		ControlURL:     "https://control.local",
-		StateDir:       stateDir,
-		EnabledActions: []string{"work.run", "work.fail"},
-		CruiseInterval: time.Hour,
-		CruiseJitter:   time.Millisecond,
-		BurstTTL:       6 * time.Hour,
-		MaxTaskRetries: 1,
-		TaskTimeout:    5 * time.Second,
-	}
-	cfg.ApplyDefaults()
-
-	api := &mockControlAPI{ackDesired: protocol.ModeBurst}
-	br := &mockBridge{}
-	eng, err := NewEngine(cfg, api, br, logging.NewWithWriter("test-agent", io.Discard))
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = eng.RegisterModule(&workModule{}, false)
-	eng.nowFunc = func() time.Time { return now }
-
-	if _, err := eng.Enroll(context.Background(), "boot-tok", false); err != nil {
-		t.Fatal(err)
-	}
-
-	api.task = &protocol.TaskEnvelope{TaskID: "t-fail-chain", TaskType: "work.fail", RemoteParams: json.RawMessage(`{}`)}
-	if err := eng.RunOnce(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if len(api.acks) != 1 || api.acks[0].Status != protocol.AckTerminalFailed {
-		t.Fatalf("expected TERMINAL_FAILED ack, got %+v", api.acks)
-	}
-	st, err := LoadState(stateDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if st.Mode != protocol.ModeBurst {
-		t.Fatalf("expected agent to remain in burst when AckResponse.DesiredMode=burst, got %s", st.Mode)
 	}
 }
 
