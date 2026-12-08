@@ -24,7 +24,7 @@ Römdal 的任务与命令分为 4 个层次：
 | 内置系统任务 | `sys.upgrade` | `sys` | 控制面 `POST /api/v1/tasks` | 拉取签名发布包并通过 `romdal-helper` 原子自更新 |
 | 业务扩展包任务 | `cert.challenge.mount` | `cert` | 控制面 `POST /api/v1/tasks` | 原子挂载 ACME/HTTP 验证文件 |
 | 业务扩展包任务 | `cert.deploy` | `cert` | 控制面 `POST /api/v1/tasks` | 校验并版本化不可变落盘 X.509 证书与私钥，原子切换 `versions/current` 软链并执行 `/usr/bin/systemctl reload nginx`（失败自动回滚） |
-| 业务扩展包任务 | `cert.challenge.cleanup` | `cert` | 控制面 `POST /api/v1/tasks` | 安全校验并清理过期 HTTP 验证文件 |
+| 业务扩展包任务 | `cert.challenge.cleanup` | `cert` | 控制面 `POST /api/v1/tasks` | 依据 `mount_task_id` 从 root 台账安全校验并清理已挂载 HTTP 验证文件 |
 | 内部特权 IPC | `sys.capabilities` | `helper` | 本机 `romdal-agent` 注册/轮询时内部调用 | 扫描本地策略并返回非敏感逻辑资源键清单 |
 | 内部特权 IPC | `sys.self_update` | `helper` | 本机 `romdal-agent` 执行 `sys.upgrade` 时内部调用 | OpenSSH 验签、防降级校验、安全解压、预检、备份与原子替换 |
 | 内部特权 IPC | `sys.verify_health` | `helper` | 本机 `romdal-agent` 每次启动 `RunOnce` 时内部调用 | 校验本地策略健康度，健康时提交删除待验证更新标记 |
@@ -49,7 +49,7 @@ Römdal 的任务与命令分为 4 个层次：
 * **执行操作**：
   1. 校验 `mode` 必须为 `cruise` 或 `burst`，否则返回 `ERR_INVALID_REQUEST`。
   2. 在 `romdal-agent` 进程内直接更新本地 `state.db`（不调用 `romdal-helper`）：
-     * **切换为 `burst`**：清空 `next_poll_at`，并设置 `burst_expires_at = now + burst_ttl`（默认 `6h`）。超过 `burst_ttl` 未再刷新时，下次唤醒会自动降级回 `cruise`。
+     * **切换为 `burst`**：清空 `next_poll_at`，并设置 `burst_expires_at = now + burst_ttl`（默认 `1h`）。超过 `burst_ttl` 未再刷新时，下次唤醒会自动降级回 `cruise`。
      * **切换为 `cruise`**：清空 `burst_expires_at`，并设置 `next_poll_at = now + cruise_interval + random(cruise_jitter)`（默认 `1h + 0~5m`）。在此时间点前由 Systemd Timer 唤醒会静默退出，不产生网络请求。
 * **返回输出**：`{"mode": "<cruise|burst>"}`
 
@@ -86,7 +86,7 @@ Römdal 的任务与命令分为 4 个层次：
 * **启用前提**：
   1. 目标机 `/etc/romdal/agent.yaml` 中配置 `enabled_actions` 包含所需动作（如 `cert.challenge.mount`、`cert.deploy`、`cert.challenge.cleanup`）。
   2. 目标机 `/etc/romdal-helper/policies.d/*.yaml` 中通过 `cert:` 列表配置站点策略，且每条策略显式声明非空 `domains` 列表（单节点内不可重复声明同一归一化域名，支持多域名 SAN 与单级通配符 `*.example.com`）。
-  3. 控制面调度器在 `POST /api/v1/tasks` 入队时会校验节点的 `enabled_actions` 是否包含该具体动作，以及 `remote_params.domain` 是否匹配节点上报的 `capabilities.resources.cert` 白名单（精确优先，支持单级通配符回退）。
+  3. 控制面调度器在 `POST /api/v1/tasks` 入队时会校验节点的 `enabled_actions` 是否包含该具体动作；对于 `cert.challenge.mount` 与 `cert.deploy`，还会校验 `remote_params.domain` 是否匹配节点上报的 `capabilities.resources.cert` 白名单（精确优先，支持单级通配符回退）；对于 `cert.challenge.cleanup`，则校验 `remote_params.mount_task_id` 对应的挂载任务存在、类型为 `cert.challenge.mount` 且属于同一 `node_id`。
 
 ### 3.1 `cert.challenge.mount` — 挂载 HTTP/ACME 验证文件
 
@@ -106,7 +106,7 @@ Römdal 的任务与命令分为 4 个层次：
   1. `romdal-agent` 校验远端正交参数及域名格式后通过 IPC 交由 `romdal-helper` 执行。
   2. `romdal-helper` 按 `domain`（精确优先、单级通配符回退）合并本地策略并校验 `file_name` 满足路径穿越防护及内置文件名正则 `^[a-zA-Z0-9_-]{8,128}$`（失败报 `ERR_INVALID_FILENAME`）。
   3. 校验 `challenge_dir` 为真实目录且目标路径非符号链接（否则报 `ERR_SYMLINK_REJECTED`）。
-  4. 在 `challenge_dir` 同目录下以 `O_CREATE|O_EXCL|O_NOFOLLOW` 和目标权限创建临时文件，写入 `token_body`、执行 `chmod`、`chown`、`fsync`，再次 `Lstat` 确认目标未变为符号链接后原子 `rename` 至目标文件并 `fsync` 目录。
+  4. **原子写入与台账登记**：在 `/var/lib/romdal-helper/challenges/.challenges.lock` 互斥锁保护下，先将挂载元数据（`task_id`、`domain`、`challenge_dir`、`file_name`、`mounted_at`）以 `0600` 原子写入 `/var/lib/romdal-helper/challenges/<task_id>.json`；随后在 `challenge_dir` 同目录下以 `O_CREATE|O_EXCL|O_NOFOLLOW` 和目标权限创建临时文件，写入 `token_body`、执行 `chmod`、`chown`、`fsync`，再次 `Lstat` 确认目标未变为符号链接后原子 `rename` 至目标文件并 `fsync` 目录（若写入验证文件失败则自动回滚删除台账文件）。
 * **返回输出**：`{"domain", "path", "bytes"}`
 
 ---
@@ -135,24 +135,24 @@ Römdal 的任务与命令分为 4 个层次：
 
 ---
 
-### 3.3 `cert.challenge.cleanup` — 清理过期验证文件
+### 3.3 `cert.challenge.cleanup` — 依据挂载任务 ID 清理验证文件
 
 * **参数（`cert.ChallengeCleanupParams`）**：
 
 | 参数名 | 类型 | 来源 | 必填 | 说明 |
 | :--- | :--- | :--- | :--- | :--- |
-| `domain` | `string` | `source:"remote"` | 是 | 站点域名（`role:"lookup_key"`），自动归一化；不可为字面通配符 |
-| `file_name` | `string` | `source:"remote"` | 是 | 待清理验证文件名（裸文件名） |
-| `domains` | `[]string` | `source:"local"` | 是 | 本地策略声明的站点域名列表 |
-| `challenge_dir` | `string` | `source:"local"` | 是 | 本地验证目录（绝对路径真实目录） |
+| `mount_task_id` | `string` | `source:"remote"` | 是 | 需清理的 `cert.challenge.mount` 任务 ID（仅允许 `[a-zA-Z0-9_-]{1,128}`，禁止路径穿越） |
 
 * **执行操作**：
-  1. 校验 `file_name` 满足路径穿越防护与内置文件名正则 `^[a-zA-Z0-9_-]{8,128}$`，并确认 `challenge_dir` 为真实目录。
-  2. `Lstat` 目标路径：
-     * 若文件不存在，幂等返回 `removed: false`。
-     * 若为符号链接或非常规文件，拒绝删除并返回 `ERR_SYMLINK_REJECTED`。
-  3. 删除目标常规文件并返回 `removed: true`。
-* **返回输出**：`{"domain", "path", "removed": <bool>}`
+  1. `romdal-agent` 与 `romdal-helper` 严格解析 `remote_params`（拒绝未知字段及旧版 `domain`/`file_name` 等参数）并校验 `mount_task_id` 格式。
+  2. `romdal-helper` 在 `/var/lib/romdal-helper/challenges/.challenges.lock` 互斥锁保护下，通过 `O_NOFOLLOW` 读取台账 `/var/lib/romdal-helper/challenges/<mount_task_id>.json`（不依赖 `policies.d` 是否仍保留该站点策略）：
+     * 若台账文件不存在（如重复清理或挂载未到达目标机），幂等返回 `removed: false`。
+  3. **重叠挂载保护**：扫描同目录下其他活跃台账；若存在其他尚未清理的挂载任务指向同一目标文件，则仅删除当前 `<mount_task_id>.json` 台账，保留磁盘文件并返回 `removed: false, retained_by_active_mount: true`。
+  4. 否则 `Lstat` 校验目标路径：
+     * 若目标文件已不存在，清理台账并幂等返回 `removed: false`。
+     * 若目标为符号链接或非常规文件，拒绝删除（保留台账）并返回 `ERR_SYMLINK_REJECTED`。
+  5. 删除目标常规文件并移除台账 `<mount_task_id>.json`，返回 `removed: true`。
+* **返回输出**：`{"mount_task_id", "domain"?, "path"?, "removed": <bool>, "retained_by_active_mount"?}`
 
 ---
 

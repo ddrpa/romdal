@@ -3,7 +3,7 @@
 本文档面向 Römdal（`romdal`）开发者，说明如何在遵守**零信任进程隔离**、**正交参数装配**、**声明式业务语义原语**以及 **CentOS 7 / `CGO_ENABLED=0` 静态兼容**的前提下，为项目安全地添加新命令。
 
 开始前建议配合阅读：
-* 架构与安全规范：[plan.md](./plan.md)
+* 架构与安全规范：[DESIGN.md](./DESIGN.md)
 * 现有任务与命令清单：[CAPABILITIES.md](./CAPABILITIES.md)
 * 二进制构建与发布流程：[RELEASE.md](./RELEASE.md)
 

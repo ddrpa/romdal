@@ -1,8 +1,8 @@
 # Römdal (`romdal`)
 
-Römdal 是一个面向受限网络与经典 Linux 环境（原生兼容 **CentOS 7 / Systemd 219 / glibc 2.17**）的零信任、纯拉取（Pull-only）任务调度与配置执行框架，一期内置半自动 HTTP 文件验证与 SSL/TLS 证书轮换模块（`cert`）。
+Römdal 是一个面向受限网络与经典 Linux 环境（CentOS 7 / Systemd 219 / glibc 2.17）的纯拉取（Pull-only）任务调度与配置执行框架。当前的目标是实现半自动 SSL/TLS 证书轮换（见 `cert` 部分）。
 
-详细架构设计与安全规范请参见 [plan.md](./plan.md)，支持的所有任务、扩展包与内置命令请参见 [docs/tasks.md](./docs/tasks.md)，可执行文件管理与版本分发指南请参见 [docs/releases.md](./docs/releases.md)。
+详细架构设计与安全规范请参见 [DESIGN.md](./DESIGN.md)，支持的所有任务、扩展包与内置命令请参见 [docs/tasks.md](./docs/tasks.md)，可执行文件管理与版本分发指南请参见 [docs/releases.md](./docs/releases.md)。
 
 ---
 
@@ -170,7 +170,7 @@ curl -sS -X POST https://control.example.com:8443/api/v1/tasks \
     }
   }'
 
-# 清理过期验证文件
+# 清理过期验证文件（传入 cert.challenge.mount 返回的 task_id）
 curl -sS -X POST https://control.example.com:8443/api/v1/tasks \
   -H "Authorization: Bearer your-strong-admin-api-key" \
   -H "Content-Type: application/json" \
@@ -178,8 +178,7 @@ curl -sS -X POST https://control.example.com:8443/api/v1/tasks \
     "node_id": "<NODE_ID>",
     "task_type": "cert.challenge.cleanup",
     "remote_params": {
-      "domain": "www.example.com",
-      "file_name": "acme-token-01"
+      "mount_task_id": "<MOUNT_TASK_ID>"
     }
   }'
 ```
@@ -238,6 +237,7 @@ curl -sS -X POST https://control.example.com:8443/api/v1/tasks \
 | `/var/lib/romdal/` | `romdal:romdal` `0700` | Agent 唯一可写运行目录（`identity/credentials.json`、`state.db`、`staging/`） |
 | `/etc/romdal-helper/policies.d/` | `root:root` `0700` | 站点资源白名单策略（`romdal` 用户不可读） |
 | `/etc/romdal-helper/allowed_signers` | `root:root` `0600` | 发版验签 OpenSSH 公钥列表 |
+| `/var/lib/romdal-helper/challenges/` | `root:root` `0700` | 已挂载验证文件台账（`cert.challenge.mount` 登记、`cert.challenge.cleanup` 核销） |
 | `/var/lib/romdal-helper/rollback/` | `root:root` `0700` | 自更新上一版本双二进制与默认策略快照 |
 | `/usr/local/libexec/romdal-boot-guard.sh` | `root:root` `0755` | Systemd `ExecStartPre` 静态启动回滚守卫 |
 
