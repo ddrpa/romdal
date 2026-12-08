@@ -127,7 +127,6 @@ type ReleaseManifest struct {
 // ReleaseMetadata is returned by GET /agent/v1/releases/{version}.
 type ReleaseMetadata struct {
 	Version      string          `json:"version"`
-	BundleURL    string          `json:"bundle_url,omitempty"`
 	BundleSHA256 string          `json:"bundle_sha256"`
 	ManifestJSON json.RawMessage `json:"manifest_json"`
 	SignaturePEM string          `json:"signature_pem"`

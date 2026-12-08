@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
-	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -23,22 +22,10 @@ type ControlClient struct {
 	httpClient *http.Client
 }
 
-// NewControlClient builds an outbound HTTP/HTTPS client configured with optional custom CA roots.
+// NewControlClient builds an outbound HTTP/HTTPS client using the OS default root CAs.
 func NewControlClient(cfg Config) (*ControlClient, error) {
-	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
-	if cfg.CACertPath != "" {
-		pemBytes, err := os.ReadFile(cfg.CACertPath)
-		if err != nil {
-			return nil, fmt.Errorf("read ca_cert_path %q: %w", cfg.CACertPath, err)
-		}
-		pool := x509.NewCertPool()
-		if !pool.AppendCertsFromPEM(pemBytes) {
-			return nil, fmt.Errorf("parse ca_cert_path %q: no valid certificates", cfg.CACertPath)
-		}
-		tlsCfg.RootCAs = pool
-	}
 	tr := &http.Transport{
-		TLSClientConfig: tlsCfg,
+		TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12},
 	}
 	debugMode := cfg.DebugMode
 	return &ControlClient{
@@ -93,28 +80,9 @@ func (c *ControlClient) GetRelease(ctx context.Context, creds Credentials, versi
 	return &resp, nil
 }
 
-// DownloadReleaseBundle downloads a release archive into destPath (bounded by 64MB).
-func (c *ControlClient) DownloadReleaseBundle(ctx context.Context, creds Credentials, version, bundleURL, destPath string) error {
-	targetURL := bundleURL
-	if targetURL == "" {
-		targetURL = c.baseURL + "/agent/v1/releases/" + version + "/bundle"
-	} else if strings.HasPrefix(targetURL, "/") {
-		targetURL = c.baseURL + targetURL
-	}
-
-	parsedURL, err := url.Parse(targetURL)
-	if err != nil || parsedURL.Host == "" {
-		return fmt.Errorf("invalid bundle URL %q", targetURL)
-	}
-	switch strings.ToLower(parsedURL.Scheme) {
-	case "https":
-	case "http":
-		if !c.debugMode {
-			return fmt.Errorf("refusing insecure http:// bundle URL %q without debug_mode", targetURL)
-		}
-	default:
-		return fmt.Errorf("unsupported bundle URL scheme %q", parsedURL.Scheme)
-	}
+// DownloadReleaseBundle downloads a release archive from romdal-control into destPath (bounded by 64MB).
+func (c *ControlClient) DownloadReleaseBundle(ctx context.Context, creds Credentials, version, destPath string) error {
+	targetURL := c.baseURL + "/agent/v1/releases/" + url.PathEscape(version) + "/bundle"
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {

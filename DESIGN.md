@@ -145,8 +145,7 @@ romdal/
 | | `/usr/local/libexec/romdal-boot-guard.sh` | `root:root` `0755` | 不可写 | 静态 POSIX Shell 启动回滚守卫，**不随 `sys.upgrade` 替换** |
 | | `/etc/systemd/system/romdal-agent.{service,timer}` | `root:root` `0644` | 只读 | Systemd 219 兼容定时脉冲单元 |
 | | `/etc/sudoers.d/romdal-agent` | `root:root` `0440` | 不可读 | 空参数锁定 `sudoers` 提权策略 |
-| **Agent 配置与私有运行目录** | `/etc/romdal/agent.yaml` | `root:romdal` `0640` | 只读 | 控制面地址、CA 路径、`enabled_actions`（`sys.*` 默认允许）、退避周期与 `burst_ttl` |
-| | `/etc/romdal/ca.crt` | `root:romdal` `0640` | 只读 | 私有 PKI/自签控制面 CA 证书（按需由引导脚本下发） |
+| **Agent 配置与私有运行目录** | `/etc/romdal/agent.yaml` | `root:romdal` `0640` | 只读 | 控制面地址、`enabled_actions`（`sys.*` 默认允许）、退避周期与 `burst_ttl` |
 | | `/var/lib/romdal/` | `romdal:romdal` `0700` | 读写（唯一可写根目录） | Agent 私有运行目录 |
 | | `/var/lib/romdal/agent.lock` | `romdal:romdal` `0600` | 读写 | 非阻塞 `flock` 进程互斥锁 |
 | | `/var/lib/romdal/identity/credentials.json` | `romdal:romdal` `0600` | 读写 | `node_id`、`control_url` 与控制面签发的 32 字节 Bearer Token |
@@ -285,10 +284,10 @@ flowchart TD
 1. **认证、统一引导与节点生命周期**（`control/internal/auth` & `control/internal/bootstrap`）：
    * **首次注册（`POST /agent/v1/enroll`）**：核销短期一次性 `bootstrap_token`，生成全局唯一 `node_id` 与 32 字节密码学随机 `node_token`（数据库仅存 SHA-256 哈希）。
    * **日常南向鉴权**：Agent 在 Header 携带 `X-Node-ID` 与 `Authorization: Bearer <node_token>`。
-   * **统一在线引导与增量注册（`install.sh`）**：不存在离线安装脚本。全局 `public_url`、`allowed_signers` 与可选 `ca_cert_pem` 统一配置在 `romdal-control`；目标机首次执行 `install.sh` 生成新 `node_id` 并持久化 `config_json`；若目标机已存在同 `control_url` 的 `credentials.json`，`install.sh` 自动调用 `romdal-agent apply-bootstrap` 执行增量合并（`enabled_actions` 并集、`policies` 新域名追加/同域名集合 Upsert/部分 SAN 重叠拒绝、`--allow-install-over` 防二进制降级、失败自动回滚），随后 `romdal-agent enroll` 在 `agent.lock` 保护下携带原 `node_id` 与旧 `node_token` 向控制面同事务完成增量合并、轮换 `node_token` 并推送 `node.reenrolled`（含 `"incremental": true`）。
+   * **统一在线引导与增量注册（`install.sh`）**：不存在离线安装脚本。全局 `public_url` 与 `allowed_signers` 统一配置在 `romdal-control`；目标机首次执行 `install.sh` 生成新 `node_id` 并持久化 `config_json`；若目标机已存在同 `control_url` 的 `credentials.json`，`install.sh` 自动调用 `romdal-agent apply-bootstrap` 执行增量合并（`enabled_actions` 并集、`policies` 新域名追加/同域名集合 Upsert/部分 SAN 重叠拒绝、`--allow-install-over` 防二进制降级、失败自动回滚），随后 `romdal-agent enroll` 在 `agent.lock` 保护下携带原 `node_id` 与旧 `node_token` 向控制面同事务完成增量合并、轮换 `node_token` 并推送 `node.reenrolled`（含 `"incremental": true`）。
    * **吊销与彻底卸载（`revoke.sh`）**：调用 `POST /api/v1/nodes/{node_id}/revoke` 立即清空 `token_hash`、置为 `REVOKED` 秒级封禁并触发 `node.revoked`；目标机执行 `revoke.sh` 停止服务并彻底卸载二进制、配置、策略与 `romdal` 用户后，回调 `POST /bootstrap/v1/revoke-ack` 触发 `node.uninstalled`。
    * **节点活性巡检（`RunLivenessMonitor`）**：周期性检查节点 `last_seen_at`，超过 `2 * (cruise_interval + cruise_jitter)`（默认 `2h10m`）未拉取即标记为 `INACTIVE` 并触发 `node.inactive`（拦截新任务投递与域名发现，但保留凭证），节点恢复拉取后自动切回 `ACTIVE` 并触发 `node.active`。
-   * **北向与 Webhook 鉴权**：上层控制台调用 `/api/v1/*` 携带 `Authorization: Bearer <admin_api_key>`（恒定时间比对）；`romdal-control` 支持成对配置 `tls_cert_file`/`tls_key_file` 启用原生 TLS，或同时省略以明文 HTTP 部署于前置 Nginx 反代之后（仅配置其一将启动报错退出）。Webhook 推送附带 `X-Romdal-Timestamp`、`X-Romdal-Event-ID`、`X-Romdal-Event-Type` 与 `X-Romdal-Signature: sha256=<HMAC-SHA256(secret, timestamp + "." + raw_body)>` 防重放。
+   * **北向与 Webhook 鉴权**：上层控制台调用 `/api/v1/*` 携带 `Authorization: Bearer <admin_api_key>`（恒定时间比对）；`romdal-control` 仅以明文 HTTP 运行（默认监听 `127.0.0.1:8080`），生产环境统一部署于前置 Nginx（公网 CA 终结 TLS）之后。Webhook 推送附带 `X-Romdal-Timestamp`、`X-Romdal-Event-ID`、`X-Romdal-Event-Type` 与 `X-Romdal-Signature: sha256=<HMAC-SHA256(secret, timestamp + "." + raw_body)>` 防重放。
 
 2. **SQLite 配置与核心表结构**（[control/internal/store/store.go](./control/internal/store/store.go)）：
    * 连接强制 `SetMaxOpenConns(1)` 配合 `writeMu` 串行收敛所有写事务，启用 `PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;`，彻底消除 `SQLITE_BUSY`。
@@ -300,7 +299,7 @@ flowchart TD
 | `bootstrap_tokens` | `token_hash` | `action` (`install`/`revoke`), `target_node_id`, `tags_json`, `config_json`, `expires_at`, `used_at`, `created_at` | 短期一次性引导与吊销令牌 |
 | `tasks` | `task_id` | `node_id`, `task_type`, `priority` (`sys.*`=100, 业务=0), `remote_params_json`, `result_json`, `status` (`PENDING`/`DISPATCHED`/`ACKED`/`DEAD_LETTER`/`CANCELLED`), `retry_count`, `last_error`, `created_at`, `dispatched_at`, `acked_at` | 任务队列与状态流转；终态自动脱敏敏感参数 |
 | `outbox_events` | `event_id` | `event_type`, `payload_json`, `delivery_status` (`PENDING`/`DELIVERED`/`FAILED`), `retry_count`, `next_retry_at`, `created_at` | 与状态变更同事务写入的异步 Webhook 发件箱 |
-| `releases` | `version` | `bundle_url`, `bundle_path`, `bundle_sha256`, `manifest_json`, `signature_pem`, `created_at` | 已签名发版包元数据与本地/外部托管索引 |
+| `releases` | `version` | `bundle_path`, `bundle_sha256`, `manifest_json`, `signature_pem`, `created_at` | 已签名发版包元数据与本地托管索引 |
 
    * **终态敏感凭据脱敏**：任务进入终态（`ACKED`、`DEAD_LETTER`、`CANCELLED`）时，自动调用 `protocol.ScrubSensitiveParams` 将 `tasks.remote_params_json` 中的 `private_key_pem`、`node_token`、`bootstrap_token`、`existing_node_token` 替换为 `"[REDACTED]"`。
 

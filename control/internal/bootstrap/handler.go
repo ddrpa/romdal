@@ -2,7 +2,6 @@ package bootstrap
 
 import (
 	"context"
-	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,11 +21,10 @@ import (
 var policyNamePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
 
 // Options configures global bootstrap settings on romdal-control:
-// public URL, global allowed_signers, and optional CA PEM.
+// public URL and global allowed_signers.
 type Options struct {
 	PublicURL      string
 	AllowedSigners string
-	CACertPEM      string
 }
 
 // Handler serves /bootstrap/v1/* endpoints for curl|sudo bash install and revoke.
@@ -58,12 +56,6 @@ func ValidateOptions(opts Options) error {
 		scheme := strings.ToLower(u.Scheme)
 		if scheme != "https" && scheme != "http" {
 			return fmt.Errorf("public_url %q must use https:// or http://", opts.PublicURL)
-		}
-	}
-	if strings.TrimSpace(opts.CACertPEM) != "" {
-		pool := x509.NewCertPool()
-		if !pool.AppendCertsFromPEM([]byte(opts.CACertPEM)) {
-			return fmt.Errorf("ca_cert_pem does not contain a valid PEM certificate")
 		}
 	}
 	return nil
@@ -164,7 +156,7 @@ func ResolveBaseURL(publicURL string, r *http.Request) string {
 		return ""
 	}
 	scheme := "http"
-	if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+	if strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
 		scheme = "https"
 	}
 	return scheme + "://" + r.Host
@@ -194,26 +186,17 @@ func (h *Handler) resolveBundle(ctx context.Context, baseURL, releaseVersion str
 	}
 
 	if rel != nil {
-		if rel.BundlePath != "" {
-			if _, statErr := os.Stat(rel.BundlePath); statErr != nil {
-				return nil, fmt.Errorf("release bundle file missing: %w", statErr)
-			}
-			return &resolvedBundle{
-				bundleURL:    baseURL + "/bootstrap/v1/bundle",
-				bundlePath:   rel.BundlePath,
-				bundleSHA256: rel.BundleSHA256,
-			}, nil
+		if rel.BundlePath == "" {
+			return nil, fmt.Errorf("release %q missing local bundle_path", rel.Version)
 		}
-		if rel.BundleURL != "" {
-			target := rel.BundleURL
-			if strings.HasPrefix(target, "/") {
-				target = baseURL + target
-			}
-			return &resolvedBundle{
-				bundleURL:    target,
-				bundleSHA256: rel.BundleSHA256,
-			}, nil
+		if _, statErr := os.Stat(rel.BundlePath); statErr != nil {
+			return nil, fmt.Errorf("release bundle file missing: %w", statErr)
 		}
+		return &resolvedBundle{
+			bundleURL:    baseURL + "/bootstrap/v1/bundle",
+			bundlePath:   rel.BundlePath,
+			bundleSHA256: rel.BundleSHA256,
+		}, nil
 	}
 
 	return nil, fmt.Errorf("no release bundle configured")
@@ -273,11 +256,7 @@ func (h *Handler) handleBundle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/gzip")
-	if bundle.bundlePath != "" {
-		http.ServeFile(w, r, bundle.bundlePath)
-		return
-	}
-	http.Error(w, "bundle hosted externally", http.StatusNotFound)
+	http.ServeFile(w, r, bundle.bundlePath)
 }
 
 func (h *Handler) handleRevokeAck(w http.ResponseWriter, r *http.Request) {

@@ -44,7 +44,7 @@ func (m *mockControlAPI) GetRelease(_ context.Context, _ Credentials, _ string) 
 	return nil, errors.New("not implemented")
 }
 
-func (m *mockControlAPI) DownloadReleaseBundle(_ context.Context, _ Credentials, _, _, _ string) error {
+func (m *mockControlAPI) DownloadReleaseBundle(_ context.Context, _ Credentials, _, _ string) error {
 	return errors.New("not implemented")
 }
 

@@ -122,13 +122,8 @@ func (h *Handler) handleGetRelease(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	bundleURL := rel.BundleURL
-	if bundleURL == "" && rel.BundlePath != "" {
-		bundleURL = "/agent/v1/releases/" + rel.Version + "/bundle"
-	}
 	writeJSON(w, http.StatusOK, protocol.ReleaseMetadata{
 		Version:      rel.Version,
-		BundleURL:    bundleURL,
 		BundleSHA256: rel.BundleSHA256,
 		ManifestJSON: rel.ManifestJSON,
 		SignaturePEM: rel.SignaturePEM,

@@ -27,16 +27,12 @@ Römdal 将 `romdal-agent` 与 `romdal-helper` 作为**统一版本、纯静态�
 
 ## 2. 控制面托管与版本索引
 
-控制面 `romdal-control` 通过 SQLite 的 `releases` 表管理已注册的发布版本（见 [control/internal/store/store.go](../control/internal/store/store.go)），核心字段包括 `version`（主键）、`bundle_url`、`bundle_path`、`bundle_sha256`、`manifest_json` 与 `signature_pem`。
+控制面 `romdal-control` 通过 SQLite 的 `releases` 表管理已注册的发布版本（见 [control/internal/store/store.go](../control/internal/store/store.go)），核心字段包括 `version`（主键）、`bundle_path`、`bundle_sha256`、`manifest_json` 与 `signature_pem`。
 
-制品托管支持以下两种方式：
+所有发布归档包均由**控制面本地文件托管**：
 
-1. **控制面本地文件托管（推荐用于无外网隔离环境）**：
-   * 将 `.tar.gz` 放置在控制面主机磁盘，并在注册版本时传入 `bundle_path`。
-   * 控制面内置接口会直接读取该文件提供下载：存量节点升级走 `GET /agent/v1/releases/{version}/bundle`（[control/internal/southbound/handler.go](../control/internal/southbound/handler.go)），新节点安装走 `GET /bootstrap/v1/bundle`（[control/internal/bootstrap/handler.go](../control/internal/bootstrap/handler.go)）。
-2. **外部 HTTPS 托管**：
-   * 将 `.tar.gz` 上传至外部对象存储或静态文件服务器，在注册版本时传入 `bundle_url`（留空 `bundle_path`）。
-   * 非调试模式下，`romdal-agent` 强制要求下载链接为 `https://`，并拦截 HTTP 重定向降级（[agent/internal/engine/client.go](../agent/internal/engine/client.go)）。
+* 将 `.tar.gz` 放置在控制面主机磁盘，并在注册版本时传入必填字段 `bundle_path`。
+* 控制面内置接口会直接读取该文件提供下载：存量节点升级走 `GET /agent/v1/releases/{version}/bundle`（[control/internal/southbound/handler.go](../control/internal/southbound/handler.go)），新节点安装走 `GET /bootstrap/v1/bundle`（[control/internal/bootstrap/handler.go](../control/internal/bootstrap/handler.go)）。
 
 ---
 
@@ -71,9 +67,7 @@ make release-bundle VERSION=0.2.0 SIGN_KEY=/path/to/release_ed25519
 
 ### 第 2 步：注册版本到控制面
 
-将 `dist/romdal-bundle-v0.2.0.tar.gz` 放到控制面本地目录（或上传至外部 HTTPS 存储）后，调用北向管理接口 `POST /api/v1/releases` 注册元数据（[control/internal/northbound/handler.go](../control/internal/northbound/handler.go)）：
-
-* **控制面本地托管示例**：
+将 `dist/romdal-bundle-v0.2.0.tar.gz` 放到控制面本地目录后，调用北向管理接口 `POST /api/v1/releases` 注册元数据（[control/internal/northbound/handler.go](../control/internal/northbound/handler.go)）：
 
 ```json
 {
@@ -84,8 +78,6 @@ make release-bundle VERSION=0.2.0 SIGN_KEY=/path/to/release_ed25519
   "signature_pem": "-----BEGIN SSH SIGNATURE-----\n..."
 }
 ```
-
-* **外部 HTTPS 托管示例**：改传 `"bundle_url": "https://artifacts.example.com/romdal/romdal-bundle-v0.2.0.tar.gz"`，留空 `bundle_path`。
 
 ### 第 3 步：分发到目标节点
 
@@ -126,7 +118,7 @@ make release-bundle VERSION=0.2.0 SIGN_KEY=/path/to/release_ed25519
 存量节点拉取到 `sys.upgrade` 任务后，由 [agent/internal/sysmod/sysmod.go](../agent/internal/sysmod/sysmod.go) 与 [agent/internal/helper/update_ops.go](../agent/internal/helper/update_ops.go) 协同完成以下安全闭环：
 
 1. **Agent 拉取与暂存**：
-   * `romdal-agent` 调用 `GET /agent/v1/releases/{version}` 获取 `manifest_json`、`signature_pem` 与 `bundle_url`，随后下载归档包，将三者以 `0600` 权限写入 `/var/lib/romdal/staging/`（执行结束时 `defer` 自动清理）。
+   * `romdal-agent` 调用 `GET /agent/v1/releases/{version}` 获取 `manifest_json` 与 `signature_pem`，随后从 `/agent/v1/releases/{version}/bundle` 下载归档包，将三者以 `0600` 权限写入 `/var/lib/romdal/staging/`（执行结束时 `defer` 自动清理）。
    * 通过匿名 Stdin/Stdout IPC 调用 `romdal-helper` 的 `sys.self_update` 动作（仅传递 3 个纯文件名）。
 2. **Helper 防 TOCTOU 内存读取与离线验签**：
    * 校验暂存文件名无路径穿越且为非符号链接的常规文件后，**一次性全量读入内存**（大小上限：`manifest.json` 1MB、`manifest.json.sig` 64KB、`bundle` 64MB），后续所有验签、哈希校验与解包均基于内存字节切片完成，彻底消除低权限用户的 TOCTOU 调包风险。

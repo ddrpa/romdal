@@ -25,9 +25,6 @@ func TestValidateConfigAndOptions(t *testing.T) {
 	if err := ValidateOptions(Options{PublicURL: "ftp://control.example.com"}); err == nil {
 		t.Fatal("expected invalid public_url scheme to be rejected")
 	}
-	if err := ValidateOptions(Options{CACertPEM: "not-a-pem"}); err == nil {
-		t.Fatal("expected invalid PEM CA cert to be rejected")
-	}
 	if err := ValidateOptions(Options{PublicURL: "https://control.example.com:8443"}); err != nil {
 		t.Fatalf("expected valid options to pass, got %v", err)
 	}
@@ -245,6 +242,11 @@ func TestBootstrapScriptsAndBundle(t *testing.T) {
 	if strings.Contains(installScript, "--config /etc/romdal/agent.yaml") {
 		t.Fatal("expected install.sh not to pass --config /etc/romdal/agent.yaml to romdal-agent")
 	}
+	for _, forbidden := range []string{"ca.crt", "--cacert", `"has_ca"`} {
+		if strings.Contains(installScript, forbidden) {
+			t.Fatalf("expected install.sh not to contain %q", forbidden)
+		}
+	}
 
 	// 2. Fetch bundle and verify SHA-256 matches embedded BUNDLE_SHA256 in install.sh.
 	bReq := httptest.NewRequest(http.MethodGet, "/bootstrap/v1/bundle", nil)
@@ -296,6 +298,11 @@ func TestBootstrapScriptsAndBundle(t *testing.T) {
 	}
 	if strings.Contains(script, "rm -f /var/lib/romdal/identity/credentials.json") {
 		t.Fatal("expected revoke.sh not to use partial credential-only cleanup")
+	}
+	for _, forbidden := range []string{"ca.crt", "--cacert"} {
+		if strings.Contains(script, forbidden) {
+			t.Fatalf("expected revoke.sh not to contain %q", forbidden)
+		}
 	}
 }
 

@@ -345,6 +345,7 @@ func TestStoreBootstrapIncrementalInstallRevokeAndLatestRelease(t *testing.T) {
 	for _, ver := range []string{"0.1.0", "0.10.0", "0.2.0"} {
 		if err := st.UpsertRelease(ctx, ReleaseRecord{
 			Version:      ver,
+			BundlePath:   "/var/lib/romdal-control/releases/romdal-bundle-v" + ver + ".tar.gz",
 			BundleSHA256: "abc",
 			ManifestJSON: json.RawMessage(`{}`),
 			SignaturePEM: "sig",

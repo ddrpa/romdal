@@ -1,5 +1,5 @@
 # Römdal Agent 最小可运行配置（由安装脚本自动生成，也可用于手动联调参考）
-# 前置 Nginx 使用公网受信任 CA 证书时，无需配置 ca_cert_path（默认使用系统根证书库）。
+# 前置 Nginx 使用公网受信任 CA 证书，节点直接使用操作系统默认根证书库校验。
 # 其余字段均采用内置默认值：
 #   state_dir: /var/lib/romdal
 #   helper_bin_path: /usr/local/libexec/romdal-helper

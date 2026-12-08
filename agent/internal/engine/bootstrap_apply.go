@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,7 +27,6 @@ const (
 // IncomingBootstrapPayload is written by install.sh and consumed by `romdal-agent apply-bootstrap`.
 type IncomingBootstrapPayload struct {
 	ControlURL string                   `json:"control_url"`
-	HasCA      bool                     `json:"has_ca"`
 	Config     protocol.BootstrapConfig `json:"config"`
 }
 
@@ -44,7 +44,6 @@ type ApplyBootstrapOptions struct {
 
 type rawAgentYAML struct {
 	ControlURL     string   `yaml:"control_url"`
-	CACertPath     string   `yaml:"ca_cert_path"`
 	DebugMode      bool     `yaml:"debug_mode"`
 	EnabledActions []string `yaml:"enabled_actions"`
 	StateDir       string   `yaml:"state_dir"`
@@ -87,7 +86,9 @@ func ApplyBootstrapConfig(opts ApplyBootstrapOptions) (bool, error) {
 		return false, fmt.Errorf("read incoming bootstrap payload: %w", err)
 	}
 	var payload IncomingBootstrapPayload
-	if err := json.Unmarshal(rawIncoming, &payload); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(rawIncoming))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&payload); err != nil {
 		return false, fmt.Errorf("parse incoming bootstrap payload: %w", err)
 	}
 	controlURL := strings.TrimRight(strings.TrimSpace(payload.ControlURL), "/")
@@ -160,7 +161,7 @@ func ApplyBootstrapConfig(opts ApplyBootstrapOptions) (bool, error) {
 		return incremental, err
 	}
 
-	agentYAML, err := RenderAgentYAML(controlURL, payload.HasCA, mergedCfg, stateDir, helperBinPath, useSudo)
+	agentYAML, err := RenderAgentYAML(controlURL, mergedCfg, stateDir, helperBinPath, useSudo)
 	if err != nil {
 		return incremental, err
 	}
@@ -230,7 +231,7 @@ func AllowInstallOver(installedVer, candidateVer string) bool {
 }
 
 // RenderAgentYAML renders agent.yaml consistently for fresh and incremental installs.
-func RenderAgentYAML(controlURL string, hasCA bool, cfg protocol.BootstrapConfig, stateDir, helperBinPath string, useSudo *bool) (string, error) {
+func RenderAgentYAML(controlURL string, cfg protocol.BootstrapConfig, stateDir, helperBinPath string, useSudo *bool) (string, error) {
 	actions, err := protocol.NormalizeEnabledActions(cfg.EnabledActions)
 	if err != nil {
 		return "", fmt.Errorf("invalid enabled_actions: %w", err)
@@ -260,11 +261,6 @@ func RenderAgentYAML(controlURL string, hasCA bool, cfg protocol.BootstrapConfig
 		"cruise_jitter":    cruiseJitter,
 		"burst_ttl":        burstTTL,
 		"max_task_retries": maxRetries,
-	}
-	if hasCA {
-		doc["ca_cert_path"] = "/etc/romdal/ca.crt"
-	} else {
-		doc["ca_cert_path"] = ""
 	}
 	if useSudo != nil {
 		doc["use_sudo"] = *useSudo

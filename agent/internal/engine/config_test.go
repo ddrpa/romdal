@@ -3,7 +3,6 @@ package engine
 import (
 	"bytes"
 	"context"
-	"encoding/pem"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -104,6 +103,15 @@ func TestLoadConfigWithOptionsDebugOverride(t *testing.T) {
 	if !cfg.DebugMode || !cfg.UsesPlainHTTP() {
 		t.Fatalf("unexpected flags after override: debug=%v plain=%v", cfg.DebugMode, cfg.UsesPlainHTTP())
 	}
+
+	// Unknown/removed fields like ca_cert_path must be rejected by strict YAML decoding.
+	legacyCfgPath := filepath.Join(dir, "legacy-agent.yaml")
+	if err := os.WriteFile(legacyCfgPath, []byte("control_url: \"https://control.example.com\"\nca_cert_path: \"/etc/romdal/ca.crt\"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfig(legacyCfgPath); err == nil {
+		t.Fatal("expected LoadConfig to reject removed ca_cert_path field")
+	}
 }
 
 func TestControlClientHTTPSDowngradeAndDebugHTTP(t *testing.T) {
@@ -112,7 +120,7 @@ func TestControlClientHTTPSDowngradeAndDebugHTTP(t *testing.T) {
 		case "/agent/v1/enroll":
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"node_id":"n-http","node_token":"tok-http"}`))
-		case "/bundle.tar.gz":
+		case "/agent/v1/releases/0.2.0/bundle":
 			_, _ = w.Write([]byte("bundle-bytes"))
 		default:
 			w.WriteHeader(http.StatusOK)
@@ -125,30 +133,24 @@ func TestControlClientHTTPSDowngradeAndDebugHTTP(t *testing.T) {
 	}))
 	defer tlsSrv.Close()
 
-	caPath := filepath.Join(t.TempDir(), "ca.crt")
-	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: tlsSrv.Certificate().Raw})
-	if err := os.WriteFile(caPath, certPEM, 0644); err != nil {
-		t.Fatal(err)
-	}
-
-	// 1. Strict mode blocks HTTPS -> HTTP redirect downgrade.
-	strictCfg := Config{ControlURL: tlsSrv.URL, CACertPath: caPath}
+	// 1. Strict mode blocks HTTPS -> HTTP redirect downgrade on both API calls and bundle downloads.
+	strictCfg := Config{ControlURL: tlsSrv.URL}
 	strictCfg.ApplyDefaults()
 	strictClient, err := NewControlClient(strictCfg)
 	if err != nil {
 		t.Fatal(err)
 	}
+	strictClient.httpClient.Transport = tlsSrv.Client().Transport
+
 	if _, err := strictClient.Enroll(context.Background(), protocol.EnrollRequest{BootstrapToken: "t", Hostname: "h"}); err == nil || !strings.Contains(err.Error(), "non-HTTPS") {
-		t.Fatalf("expected redirect downgrade error, got: %v", err)
+		t.Fatalf("expected redirect downgrade error on Enroll, got: %v", err)
 	}
-
-	// 2. Strict mode blocks external http:// bundle URL.
 	bundleDest := filepath.Join(t.TempDir(), "bundle.tar.gz")
-	if err := strictClient.DownloadReleaseBundle(context.Background(), Credentials{}, "0.2.0", plainSrv.URL+"/bundle.tar.gz", bundleDest); err == nil || !strings.Contains(err.Error(), "insecure http://") {
-		t.Fatalf("expected DownloadReleaseBundle to reject http:// in strict mode, got: %v", err)
+	if err := strictClient.DownloadReleaseBundle(context.Background(), Credentials{}, "0.2.0", bundleDest); err == nil || !strings.Contains(err.Error(), "non-HTTPS") {
+		t.Fatalf("expected redirect downgrade error on DownloadReleaseBundle, got: %v", err)
 	}
 
-	// 3. Debug mode allows plain HTTP control_url and http:// bundle downloads.
+	// 2. Debug mode allows plain HTTP control_url and bundle downloads.
 	debugCfg := Config{ControlURL: plainSrv.URL, DebugMode: true}
 	debugCfg.ApplyDefaults()
 	debugClient, err := NewControlClient(debugCfg)
@@ -159,7 +161,7 @@ func TestControlClientHTTPSDowngradeAndDebugHTTP(t *testing.T) {
 	if err != nil || resp.NodeID != "n-http" {
 		t.Fatalf("expected Enroll over HTTP in debug mode to succeed, got resp=%+v err=%v", resp, err)
 	}
-	if err := debugClient.DownloadReleaseBundle(context.Background(), Credentials{}, "0.2.0", plainSrv.URL+"/bundle.tar.gz", bundleDest); err != nil {
+	if err := debugClient.DownloadReleaseBundle(context.Background(), Credentials{}, "0.2.0", bundleDest); err != nil {
 		t.Fatalf("expected DownloadReleaseBundle over HTTP in debug mode to succeed, got: %v", err)
 	}
 	gotBytes, err := os.ReadFile(bundleDest)
@@ -170,13 +172,11 @@ func TestControlClientHTTPSDowngradeAndDebugHTTP(t *testing.T) {
 
 func TestDeployExampleAgentConfigs(t *testing.T) {
 	paths := []struct {
-		name      string
-		rel       string
-		wantCA    string
-		wantPorts bool
+		name string
+		rel  string
 	}{
-		{name: "minimal", rel: "../../../deploy/examples/minimal/agent.yaml", wantCA: ""},
-		{name: "full", rel: "../../../deploy/examples/full/agent.yaml", wantCA: "/etc/romdal/ca.crt"},
+		{name: "minimal", rel: "../../../deploy/examples/minimal/agent.yaml"},
+		{name: "full", rel: "../../../deploy/examples/full/agent.yaml"},
 	}
 	for _, tc := range paths {
 		t.Run(tc.name, func(t *testing.T) {
@@ -194,9 +194,6 @@ func TestDeployExampleAgentConfigs(t *testing.T) {
 			cfg, err := LoadConfig(filepath.Clean(tc.rel))
 			if err != nil {
 				t.Fatalf("LoadConfig(%s): %v", tc.rel, err)
-			}
-			if cfg.CACertPath != tc.wantCA {
-				t.Fatalf("CACertPath = %q, want %q", cfg.CACertPath, tc.wantCA)
 			}
 			if !cfg.ShouldUseSudo() {
 				t.Fatal("expected ShouldUseSudo() == true")

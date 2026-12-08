@@ -13,15 +13,12 @@ import (
 
 func renderInstallScript(tok, baseURL string, opts Options, cfg protocol.BootstrapConfig, bundle *resolvedBundle) (string, error) {
 	controlURL := strings.TrimRight(strings.TrimSpace(baseURL), "/")
-	hasCA := strings.TrimSpace(opts.CACertPEM) != ""
 
 	incomingPayload := struct {
 		ControlURL string                   `json:"control_url"`
-		HasCA      bool                     `json:"has_ca"`
 		Config     protocol.BootstrapConfig `json:"config"`
 	}{
 		ControlURL: controlURL,
-		HasCA:      hasCA,
 		Config:     cfg,
 	}
 	incomingBytes, err := json.MarshalIndent(incomingPayload, "", "  ")
@@ -38,9 +35,6 @@ func renderInstallScript(tok, baseURL string, opts Options, cfg protocol.Bootstr
 	b.WriteString("    if [[ \"${_ROMDAL_COMMITTED}\" -eq 0 && -n \"${_ROMDAL_TMPDIR}\" && -d \"${_ROMDAL_TMPDIR}/backup\" ]]; then\n")
 	b.WriteString("        if [[ -f \"${_ROMDAL_TMPDIR}/backup/agent.yaml\" ]]; then\n")
 	b.WriteString("            cp -a \"${_ROMDAL_TMPDIR}/backup/agent.yaml\" /etc/romdal/agent.yaml 2>/dev/null || true\n")
-	b.WriteString("        fi\n")
-	b.WriteString("        if [[ -f \"${_ROMDAL_TMPDIR}/backup/ca.crt\" ]]; then\n")
-	b.WriteString("            cp -a \"${_ROMDAL_TMPDIR}/backup/ca.crt\" /etc/romdal/ca.crt 2>/dev/null || true\n")
 	b.WriteString("        fi\n")
 	b.WriteString("        if [[ -d \"${_ROMDAL_TMPDIR}/backup/policies.d\" ]]; then\n")
 	b.WriteString("            rm -f /etc/romdal-helper/policies.d/*.yaml /etc/romdal-helper/policies.d/*.yml 2>/dev/null || true\n")
@@ -68,9 +62,6 @@ func renderInstallScript(tok, baseURL string, opts Options, cfg protocol.Bootstr
 	b.WriteString("    if [[ -f /etc/romdal/agent.yaml ]]; then\n")
 	b.WriteString("        cp -a /etc/romdal/agent.yaml \"$_ROMDAL_TMPDIR/backup/agent.yaml\"\n")
 	b.WriteString("    fi\n")
-	b.WriteString("    if [[ -f /etc/romdal/ca.crt ]]; then\n")
-	b.WriteString("        cp -a /etc/romdal/ca.crt \"$_ROMDAL_TMPDIR/backup/ca.crt\"\n")
-	b.WriteString("    fi\n")
 	b.WriteString("    if [[ -d /etc/romdal-helper/policies.d ]]; then\n")
 	b.WriteString("        mkdir -p \"$_ROMDAL_TMPDIR/backup/policies.d\"\n")
 	b.WriteString("        cp -a /etc/romdal-helper/policies.d/. \"$_ROMDAL_TMPDIR/backup/policies.d/\"\n")
@@ -85,15 +76,7 @@ func renderInstallScript(tok, baseURL string, opts Options, cfg protocol.Bootstr
 	b.WriteString("    install -d -m 0700 -o romdal -g romdal /var/lib/romdal /var/lib/romdal/identity /var/lib/romdal/staging\n")
 	b.WriteString("    install -d -m 0700 -o root -g root /etc/romdal-helper /etc/romdal-helper/policies.d /var/lib/romdal-helper /var/lib/romdal-helper/rollback /var/lib/romdal-helper/challenges\n\n")
 
-	if hasCA {
-		writeHeredoc(&b, "/etc/romdal/ca.crt", opts.CACertPEM, "0640", "root:romdal")
-	}
-
-	b.WriteString("    local CURL_ARGS=(-fsSL)\n")
-	b.WriteString("    if [[ -f /etc/romdal/ca.crt ]]; then\n")
-	b.WriteString("        CURL_ARGS+=(--cacert /etc/romdal/ca.crt)\n")
-	b.WriteString("    fi\n")
-	b.WriteString("    curl \"${CURL_ARGS[@]}\" --config - -o \"$_ROMDAL_TMPDIR/bundle.tar.gz\" \"$BUNDLE_URL\" <<EOF\n")
+	b.WriteString("    curl -fsSL --config - -o \"$_ROMDAL_TMPDIR/bundle.tar.gz\" \"$BUNDLE_URL\" <<EOF\n")
 	b.WriteString("header = \"Authorization: Bearer ${BOOTSTRAP_TOKEN}\"\n")
 	b.WriteString("EOF\n\n")
 
@@ -180,13 +163,7 @@ func renderRevokeScript(tok, targetNodeID, baseURL string) string {
 	writeNodeIDGuard(&b, targetNodeID)
 
 	b.WriteString("    local BOOTSTRAP_TOKEN=" + shellQuote(tok) + "\n")
-	b.WriteString("    local ACK_URL=" + shellQuote(ackURL) + "\n")
-	b.WriteString("    local TMP_CA=''\n")
-	b.WriteString("    trap '[[ -n \"$TMP_CA\" ]] && rm -f \"$TMP_CA\"' EXIT\n")
-	b.WriteString("    if [[ -f /etc/romdal/ca.crt ]]; then\n")
-	b.WriteString("        TMP_CA=\"$(mktemp)\"\n")
-	b.WriteString("        cp -f /etc/romdal/ca.crt \"$TMP_CA\"\n")
-	b.WriteString("    fi\n\n")
+	b.WriteString("    local ACK_URL=" + shellQuote(ackURL) + "\n\n")
 
 	b.WriteString("    systemctl disable --now romdal-agent.timer romdal-agent.service 2>/dev/null || true\n")
 	b.WriteString("    rm -f /etc/systemd/system/romdal-agent.timer /etc/systemd/system/romdal-agent.service\n")
@@ -195,13 +172,9 @@ func renderRevokeScript(tok, targetNodeID, baseURL string) string {
 	b.WriteString("    rm -rf /var/lib/romdal /etc/romdal /etc/romdal-helper /var/lib/romdal-helper /usr/share/romdal-helper\n")
 	b.WriteString("    userdel romdal 2>/dev/null || true\n")
 
-	b.WriteString("\n    local CURL_ARGS=(-fsSL -X POST -H 'Content-Type: application/json')\n")
-	b.WriteString("    if [[ -n \"$TMP_CA\" ]]; then\n")
-	b.WriteString("        CURL_ARGS+=(--cacert \"$TMP_CA\")\n")
-	b.WriteString("    fi\n")
-	b.WriteString("    local HOST_NAME\n")
+	b.WriteString("\n    local HOST_NAME\n")
 	b.WriteString("    HOST_NAME=\"$(hostname 2>/dev/null || echo unknown)\"\n")
-	b.WriteString("    curl \"${CURL_ARGS[@]}\" --config - -d \"{\\\"hostname\\\":\\\"${HOST_NAME}\\\"}\" \"$ACK_URL\" <<EOF\n")
+	b.WriteString("    curl -fsSL -X POST -H 'Content-Type: application/json' --config - -d \"{\\\"hostname\\\":\\\"${HOST_NAME}\\\"}\" \"$ACK_URL\" <<EOF\n")
 	b.WriteString("header = \"Authorization: Bearer ${BOOTSTRAP_TOKEN}\"\n")
 	b.WriteString("EOF\n")
 	b.WriteString("    echo 'Römdal host uninstalled and revoked successfully.'\n")

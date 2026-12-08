@@ -33,7 +33,6 @@ func TestApplyBootstrapConfigFreshAndIncremental(t *testing.T) {
 	// 1. Fresh install with empty enabled_actions renders fail-closed enabled_actions: [].
 	writeIncoming(IncomingBootstrapPayload{
 		ControlURL: "https://control.example.com:8443",
-		HasCA:      true,
 		Config: protocol.BootstrapConfig{
 			EnabledActions: []string{protocol.ActionCertDeploy},
 			CruiseInterval: "30m",
@@ -88,7 +87,6 @@ func TestApplyBootstrapConfigFreshAndIncremental(t *testing.T) {
 	// 2. Incremental install: Domain B under same "default" key + unioned actions + Upsert legacy.
 	writeIncoming(IncomingBootstrapPayload{
 		ControlURL: "https://control.example.com:8443/",
-		HasCA:      true,
 		Config: protocol.BootstrapConfig{
 			EnabledActions: []string{protocol.ActionCertChallengeMount, protocol.ActionCertDeploy, protocol.ActionCertChallengeCleanup},
 			Policies: map[string]any{
@@ -147,7 +145,6 @@ func TestApplyBootstrapConfigFreshAndIncremental(t *testing.T) {
 	// 3. Partial SAN overlap fails and leaves existing files untouched.
 	writeIncoming(IncomingBootstrapPayload{
 		ControlURL: "https://control.example.com:8443",
-		HasCA:      true,
 		Config: protocol.BootstrapConfig{
 			EnabledActions: []string{"custom.extra"},
 			Policies: map[string]any{
@@ -188,8 +185,8 @@ func TestApplyBootstrapConfigFreshAndIncremental(t *testing.T) {
 		t.Fatal("expected mismatched control_url to be rejected")
 	}
 
-	// 5. RenderAgentYAML with empty actions outputs fail-closed enabled_actions: [].
-	emptyYAML, err := RenderAgentYAML("https://control.example.com", false, protocol.BootstrapConfig{}, "", "", nil)
+	// 5. RenderAgentYAML with empty actions outputs fail-closed enabled_actions: [] and omits ca_cert_path.
+	emptyYAML, err := RenderAgentYAML("https://control.example.com", protocol.BootstrapConfig{}, "", "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -198,6 +195,9 @@ func TestApplyBootstrapConfigFreshAndIncremental(t *testing.T) {
 	}
 	if !strings.Contains(emptyYAML, "burst_ttl: 1h") {
 		t.Fatalf("expected default burst_ttl: 1h, got:\n%s", emptyYAML)
+	}
+	if strings.Contains(emptyYAML, "ca_cert_path") {
+		t.Fatalf("expected RenderAgentYAML not to contain ca_cert_path, got:\n%s", emptyYAML)
 	}
 }
 

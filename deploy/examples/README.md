@@ -11,13 +11,13 @@
 
 | 维度 | [minimal/](./minimal)（最小可运行） | [full/](./full)（完整配置参考） |
 | :--- | :--- | :--- |
-| **TLS 终结位置** | 前置 Nginx 终结 TLS（[nginx-control.conf](./minimal/nginx-control.conf)） | `romdal-control` 自身监听 `:8443` 并处理 TLS |
-| **控制面证书配置** | 不配置 `tls_cert_file` / `tls_key_file`，仅监听 `127.0.0.1:8080` 明文 HTTP | 成对配置 `tls_cert_file` 与 `tls_key_file` |
-| **Agent CA 校验** | 省略 `ca_cert_path`，直接信任操作系统默认根证书库（适用于公网 CA） | 配置 `ca_cert_path` 指向私有 CA（下发自 `ca_cert_file` / `ca_cert_pem`） |
+| **TLS 终结位置** | 前置 Nginx 终结 TLS（[nginx-control.conf](./minimal/nginx-control.conf)） | 前置 Nginx 终结 TLS（[nginx-control.conf](./minimal/nginx-control.conf)） |
+| **控制面监听** | 仅监听 `127.0.0.1:8080` 明文 HTTP | 仅监听 `127.0.0.1:8080` 明文 HTTP |
+| **Agent CA 校验** | 直接信任操作系统默认根证书库（适用于公网 CA） | 直接信任操作系统默认根证书库（适用于公网 CA） |
 | **Webhook 推送** | 关闭（省略 `webhook_url` / `webhook_secret`） | 开启 Outbox 异步 HMAC-SHA256 签名回推 |
 | **自更新验签** | 关闭（省略 `allowed_signers*`） | 配置 `allowed_signers_file`（含内联 `allowed_signers` 注释） |
 | **其他调优项** | 全部省略，使用程序内置默认值 | 显式列出全部受支持字段、默认值与枚举说明 |
-| **适用场景** | 已有 Nginx/反代网关、快速上线、极简运维 | 自建私有 PKI、对接控制台 Webhook、启用自更新、参数调优查阅 |
+| **适用场景** | 已有 Nginx/反代网关、快速上线、极简运维 | 对接控制台 Webhook、启用自更新、参数调优查阅 |
 
 ---
 
@@ -35,7 +35,7 @@
 ## 按需组合建议
 
 * **Nginx 终结 TLS + 启用 Webhook 与发版验签**：以 [minimal/control.yaml](./minimal/control.yaml) 为基础，从 [full/control.yaml](./full/control.yaml) 复制 `webhook_url`、`webhook_secret` 与 `allowed_signers_file`（或 `allowed_signers`）即可。
-* **Nginx 使用自签/私有 CA**：保持 `tls_cert_file` / `tls_key_file` 留空，但在控制面额外配置 `ca_cert_file`（或 `ca_cert_pem`），安装脚本会自动将 CA 下发至节点 `/etc/romdal/ca.crt` 并写入 `agent.yaml` 的 `ca_cert_path`。
+* **本地开发/测试直连 HTTP**：在 `agent.yaml` 中设置 `debug_mode: true`（或传入 `--debug`），配合 `http://` 控制面地址进行联调（生产环境严禁开启）。
 
 ---
 

@@ -33,7 +33,7 @@ func NewHandler(st *store.Store, sched *scheduler.Scheduler, adminAPIKey string)
 	}
 }
 
-// SetBootstrapOptions configures global bootstrap options (public URL, allowed_signers, CA PEM).
+// SetBootstrapOptions configures global bootstrap options (public URL, allowed_signers).
 func (h *Handler) SetBootstrapOptions(opts bootstrap.Options) *Handler {
 	opts.PublicURL = strings.TrimRight(strings.TrimSpace(opts.PublicURL), "/")
 	h.bootstrapOpts = opts
@@ -294,23 +294,26 @@ func (h *Handler) handleCancelTask(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) handleCreateRelease(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Version      string          `json:"version"`
-		BundleURL    string          `json:"bundle_url"`
 		BundlePath   string          `json:"bundle_path"`
 		BundleSHA256 string          `json:"bundle_sha256"`
 		ManifestJSON json.RawMessage `json:"manifest_json"`
 		SignaturePEM string          `json:"signature_pem"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2<<20)).Decode(&req); err != nil {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2<<20))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid json")
 		return
 	}
-	if req.Version == "" || req.BundleSHA256 == "" || len(req.ManifestJSON) == 0 || req.SignaturePEM == "" {
-		writeError(w, http.StatusBadRequest, "version, bundle_sha256, manifest_json, and signature_pem are required")
+	req.Version = strings.TrimSpace(req.Version)
+	req.BundlePath = strings.TrimSpace(req.BundlePath)
+	req.BundleSHA256 = strings.TrimSpace(req.BundleSHA256)
+	if req.Version == "" || req.BundlePath == "" || req.BundleSHA256 == "" || len(req.ManifestJSON) == 0 || req.SignaturePEM == "" {
+		writeError(w, http.StatusBadRequest, "version, bundle_path, bundle_sha256, manifest_json, and signature_pem are required")
 		return
 	}
 	if err := h.store.UpsertRelease(r.Context(), store.ReleaseRecord{
 		Version:      req.Version,
-		BundleURL:    req.BundleURL,
 		BundlePath:   req.BundlePath,
 		BundleSHA256: req.BundleSHA256,
 		ManifestJSON: req.ManifestJSON,

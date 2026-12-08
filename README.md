@@ -80,21 +80,19 @@ make release-bundle VERSION=0.2.0 SIGN_KEY=/path/to/release_ed25519
 
 ```bash
 ./bin/romdal-control \
-  --listen :8443 \
+  --listen 127.0.0.1:8080 \
   --db /var/lib/romdal-control/romdal.db \
-  --admin-key "your-strong-admin-api-key" \
-  --tls-cert /etc/romdal-control/server.crt \
-  --tls-key /etc/romdal-control/server.key
+  --admin-key "your-strong-admin-api-key"
 ```
 
 ### 2. 签发一次性引导令牌并获取一键安装命令
 
 不存在离线安装脚本，所有节点安装均须通过控制面完成（`romdal-control` 作为唯一数据源在 `nodes` 表持久化节点配置与 `local` 策略，Spring Boot 控制台仅作为无状态操作界面）。
 
-控制面全局配置（`public_url`、`allowed_signers`、`ca_cert_file`）在 `control.yaml` 中统一配置；节点安装时通过北向接口提交节点专属 `config`（**`policies` 必填**）：
+控制面全局配置（`public_url`、`allowed_signers`）在 `control.yaml` 中统一配置；节点安装时通过北向接口提交节点专属 `config`（**`policies` 必填**）：
 
 ```bash
-curl -sS -X POST https://control.example.com:8443/api/v1/bootstrap-tokens \
+curl -sS -X POST https://control.example.com/api/v1/bootstrap-tokens \
   -H "Authorization: Bearer your-strong-admin-api-key" \
   -H "Content-Type: application/json" \
   -d '{
@@ -127,12 +125,12 @@ curl -sS -X POST https://control.example.com:8443/api/v1/bootstrap-tokens \
 控制面返回 `bootstrap_token`、`script_url` 与可直接执行的 `command`：
 
 ```bash
-curl -fsSL "https://control.example.com:8443/bootstrap/v1/install.sh?token=<BOOTSTRAP_TOKEN>" | sudo bash
+curl -fsSL "https://control.example.com/bootstrap/v1/install.sh?token=<BOOTSTRAP_TOKEN>" | sudo bash
 ```
 
 ### 3. 在目标机部署并注册
 
-在目标机以 `root` 或 `sudo bash` 执行上述返回的一键命令即可自动完成：二进制拉取与 SHA-256 校验、`romdal` 账号与隔离目录初始化、全局 `control_url` / `ca.crt` / `allowed_signers` 与节点 `agent.yaml` / `policies.d/*.yaml` 落盘、`--self-check` 预检、`enroll` 注册（同时将节点 `config` 持久化至控制面 `nodes` 表）以及启用 `romdal-agent.timer`。
+在目标机以 `root` 或 `sudo bash` 执行上述返回的一键命令即可自动完成：二进制拉取与 SHA-256 校验、`romdal` 账号与隔离目录初始化、全局 `control_url` / `allowed_signers` 与节点 `agent.yaml` / `policies.d/*.yaml` 落盘、`--self-check` 预检、`enroll` 注册（同时将节点 `config` 持久化至控制面 `nodes` 表）以及启用 `romdal-agent.timer`。
 
 > [!NOTE]
 > `source:"local"` 参数（如 `domains`、`challenge_dir`、`cert_dir`、`challenge_owner`、`cert_owner`）存储在远端控制面（`nodes.config_json`），仅代表**运行期不可由远端任务修改**，只能通过统一的 `install.sh`（首次安装或增量注册）由目标机 `root` 确认落盘。
@@ -200,7 +198,7 @@ curl -sS -X POST https://control.example.com:8443/api/v1/tasks \
 | `POST /api/v1/tasks` | 投递单任务（支持 `auto_burst` 唤醒节点，编排由上层控制台负责） |
 | `GET /api/v1/tasks/{task_id}` | 查询任务状态（终态自动脱敏 `private_key_pem`） |
 | `POST /api/v1/tasks/{task_id}/cancel` | 取消待执行任务并脱敏参数 |
-| `POST /api/v1/releases` | 注册签名发布包元数据（支持本地托管或外部 URL） |
+| `POST /api/v1/releases` | 注册签名发布包元数据（由控制面本地 `bundle_path` 托管） |
 
 ### 南向节点 API（`enroll` 使用一次性令牌，其余需 `X-Node-ID` + `Bearer <node_token>`）
 
@@ -270,4 +268,4 @@ journalctl -u romdal-agent.service -n 100 --no-pager
    romdal-agent enroll --token "<BOOTSTRAP_TOKEN>" --debug
    romdal-agent --debug
    ```
-3. **控制面反向代理部署**：`romdal-control` 在省略 `tls_cert_file` 与 `tls_key_file` 时会以明文 HTTP 启动，适合部署在 Nginx 等终结 TLS 的反向代理后方；若仅配置其中一项则会启动报错退出。
+3. **控制面反向代理部署**：`romdal-control` 仅以明文 HTTP 启动（默认监听 `127.0.0.1:8080`），生产环境应部署在 Nginx 等终结 TLS（使用公网受信任 CA 证书）的反向代理后方。

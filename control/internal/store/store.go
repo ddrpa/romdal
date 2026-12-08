@@ -93,8 +93,7 @@ type OutboxEvent struct {
 // ReleaseRecord represents a row in the releases table.
 type ReleaseRecord struct {
 	Version      string          `json:"version"`
-	BundleURL    string          `json:"bundle_url,omitempty"`
-	BundlePath   string          `json:"bundle_path,omitempty"`
+	BundlePath   string          `json:"bundle_path"`
 	BundleSHA256 string          `json:"bundle_sha256"`
 	ManifestJSON json.RawMessage `json:"manifest_json"`
 	SignaturePEM string          `json:"signature_pem"`
@@ -188,8 +187,7 @@ func (s *Store) migrate() error {
 		`CREATE INDEX IF NOT EXISTS idx_outbox_pending ON outbox_events(delivery_status, next_retry_at);`,
 		`CREATE TABLE IF NOT EXISTS releases (
 			version TEXT PRIMARY KEY,
-			bundle_url TEXT NOT NULL DEFAULT '',
-			bundle_path TEXT NOT NULL DEFAULT '',
+			bundle_path TEXT NOT NULL,
 			bundle_sha256 TEXT NOT NULL,
 			manifest_json TEXT NOT NULL,
 			signature_pem TEXT NOT NULL,
@@ -1205,15 +1203,14 @@ func (s *Store) UpsertRelease(ctx context.Context, r ReleaseRecord) error {
 	defer s.writeMu.Unlock()
 
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO releases (version, bundle_url, bundle_path, bundle_sha256, manifest_json, signature_pem, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?)
+		`INSERT INTO releases (version, bundle_path, bundle_sha256, manifest_json, signature_pem, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(version) DO UPDATE SET
-		   bundle_url=excluded.bundle_url,
 		   bundle_path=excluded.bundle_path,
 		   bundle_sha256=excluded.bundle_sha256,
 		   manifest_json=excluded.manifest_json,
 		   signature_pem=excluded.signature_pem`,
-		r.Version, r.BundleURL, r.BundlePath, r.BundleSHA256, string(r.ManifestJSON), r.SignaturePEM, now,
+		r.Version, r.BundlePath, r.BundleSHA256, string(r.ManifestJSON), r.SignaturePEM, now,
 	)
 	return err
 }
@@ -1225,9 +1222,9 @@ func (s *Store) GetRelease(ctx context.Context, version string) (*ReleaseRecord,
 		manifest string
 	)
 	err := s.db.QueryRowContext(ctx,
-		`SELECT version, bundle_url, bundle_path, bundle_sha256, manifest_json, signature_pem, created_at FROM releases WHERE version = ?`,
+		`SELECT version, bundle_path, bundle_sha256, manifest_json, signature_pem, created_at FROM releases WHERE version = ?`,
 		version,
-	).Scan(&r.Version, &r.BundleURL, &r.BundlePath, &r.BundleSHA256, &manifest, &r.SignaturePEM, &r.CreatedAt)
+	).Scan(&r.Version, &r.BundlePath, &r.BundleSHA256, &manifest, &r.SignaturePEM, &r.CreatedAt)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
@@ -1241,7 +1238,7 @@ func (s *Store) GetRelease(ctx context.Context, version string) (*ReleaseRecord,
 // GetLatestRelease returns the release with the highest semantic version.
 func (s *Store) GetLatestRelease(ctx context.Context) (*ReleaseRecord, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT version, bundle_url, bundle_path, bundle_sha256, manifest_json, signature_pem, created_at FROM releases`,
+		`SELECT version, bundle_path, bundle_sha256, manifest_json, signature_pem, created_at FROM releases`,
 	)
 	if err != nil {
 		return nil, err
@@ -1254,7 +1251,7 @@ func (s *Store) GetLatestRelease(ctx context.Context) (*ReleaseRecord, error) {
 			r        ReleaseRecord
 			manifest string
 		)
-		if err := rows.Scan(&r.Version, &r.BundleURL, &r.BundlePath, &r.BundleSHA256, &manifest, &r.SignaturePEM, &r.CreatedAt); err != nil {
+		if err := rows.Scan(&r.Version, &r.BundlePath, &r.BundleSHA256, &manifest, &r.SignaturePEM, &r.CreatedAt); err != nil {
 			return nil, err
 		}
 		r.ManifestJSON = json.RawMessage(manifest)

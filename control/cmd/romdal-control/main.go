@@ -1,9 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/signal"
@@ -23,18 +26,14 @@ import (
 )
 
 type controlConfig struct {
-	ListenAddr          string        `yaml:"listen_addr"`
-	DBPath              string        `yaml:"db_path"`
-	AdminAPIKey         string        `yaml:"admin_api_key"`
-	WebhookURL          string        `yaml:"webhook_url"`
-	WebhookSecret       string        `yaml:"webhook_secret"`
-	TLSCertFile         string        `yaml:"tls_cert_file"`
-	TLSKeyFile          string        `yaml:"tls_key_file"`
+	ListenAddr         string `yaml:"listen_addr"`
+	DBPath             string `yaml:"db_path"`
+	AdminAPIKey        string `yaml:"admin_api_key"`
+	WebhookURL         string `yaml:"webhook_url"`
+	WebhookSecret      string `yaml:"webhook_secret"`
 	PublicURL          string `yaml:"public_url"`
 	AllowedSigners     string `yaml:"allowed_signers"`
-	AllowedSignersFile  string        `yaml:"allowed_signers_file"`
-	CACertPEM           string        `yaml:"ca_cert_pem"`
-	CACertFile          string        `yaml:"ca_cert_file"`
+	AllowedSignersFile string `yaml:"allowed_signers_file"`
 }
 
 func main() {
@@ -44,31 +43,25 @@ func main() {
 	}
 
 	cfgPath := flag.String("config", "", "path to control.yaml")
-	listenAddr := flag.String("listen", ":8443", "listen address")
+	listenAddr := flag.String("listen", "127.0.0.1:8080", "listen address")
 	dbPath := flag.String("db", "/var/lib/romdal-control/romdal.db", "SQLite database path")
 	adminKey := flag.String("admin-key", "", "northbound admin bearer API key")
 	webhookURL := flag.String("webhook-url", "", "outbox webhook target URL")
 	webhookSecret := flag.String("webhook-secret", "", "outbox webhook HMAC secret")
-	tlsCert := flag.String("tls-cert", "", "TLS certificate PEM file")
-	tlsKey := flag.String("tls-key", "", "TLS private key PEM file")
 	publicURL := flag.String("public-url", "", "external base URL for bootstrap script links")
 	allowedSigners := flag.String("allowed-signers", "", "global OpenSSH allowed_signers content for release signature verification")
 	allowedSignersFile := flag.String("allowed-signers-file", "", "path to global OpenSSH allowed_signers file")
-	caCertFile := flag.String("ca-cert-file", "", "path to CA certificate PEM distributed to enrolled nodes")
 	flag.Parse()
 
 	cfg := controlConfig{
-		ListenAddr:          *listenAddr,
-		DBPath:              *dbPath,
-		AdminAPIKey:         *adminKey,
-		WebhookURL:          *webhookURL,
-		WebhookSecret:       *webhookSecret,
-		TLSCertFile:         *tlsCert,
-		TLSKeyFile:          *tlsKey,
+		ListenAddr:         *listenAddr,
+		DBPath:             *dbPath,
+		AdminAPIKey:        *adminKey,
+		WebhookURL:         *webhookURL,
+		WebhookSecret:      *webhookSecret,
 		PublicURL:          *publicURL,
 		AllowedSigners:     *allowedSigners,
-		AllowedSignersFile:  *allowedSignersFile,
-		CACertFile:          *caCertFile,
+		AllowedSignersFile: *allowedSignersFile,
 	}
 	if *cfgPath != "" {
 		b, err := os.ReadFile(*cfgPath)
@@ -76,7 +69,9 @@ func main() {
 			fmt.Fprintf(os.Stderr, "read config: %v\n", err)
 			os.Exit(1)
 		}
-		if err := yaml.Unmarshal(b, &cfg); err != nil {
+		dec := yaml.NewDecoder(bytes.NewReader(b))
+		dec.KnownFields(true)
+		if err := dec.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
 			fmt.Fprintf(os.Stderr, "parse config: %v\n", err)
 			os.Exit(1)
 		}
@@ -91,12 +86,6 @@ func main() {
 		fmt.Fprintln(os.Stderr, "admin_api_key (or --admin-key / ROMDAL_ADMIN_API_KEY) is required")
 		os.Exit(2)
 	}
-	hasCert := cfg.TLSCertFile != ""
-	hasKey := cfg.TLSKeyFile != ""
-	if hasCert != hasKey {
-		fmt.Fprintln(os.Stderr, "tls_cert_file and tls_key_file must both be specified together (or both omitted when running behind a TLS-terminating reverse proxy)")
-		os.Exit(2)
-	}
 
 	if cfg.AllowedSigners == "" && cfg.AllowedSignersFile != "" {
 		b, err := os.ReadFile(cfg.AllowedSignersFile)
@@ -106,19 +95,10 @@ func main() {
 		}
 		cfg.AllowedSigners = string(b)
 	}
-	if cfg.CACertPEM == "" && cfg.CACertFile != "" {
-		b, err := os.ReadFile(cfg.CACertFile)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "read ca_cert_file: %v\n", err)
-			os.Exit(2)
-		}
-		cfg.CACertPEM = string(b)
-	}
 
 	bootstrapOpts := bootstrap.Options{
 		PublicURL:      cfg.PublicURL,
 		AllowedSigners: cfg.AllowedSigners,
-		CACertPEM:      cfg.CACertPEM,
 	}
 	if err := bootstrap.ValidateOptions(bootstrapOpts); err != nil {
 		fmt.Fprintf(os.Stderr, "invalid bootstrap config: %v\n", err)
@@ -162,25 +142,13 @@ func main() {
 		_ = srv.Shutdown(shutCtx)
 	}()
 
-	if hasCert && hasKey {
-		logger.Log(logging.Entry{
-			Level:  logging.LevelInfo,
-			Action: "server.start",
-			Result: "LISTENING",
-			Msg:    "listening on " + cfg.ListenAddr + " (https)",
-			Extra:  map[string]any{"tls": true},
-		})
-		err = srv.ListenAndServeTLS(cfg.TLSCertFile, cfg.TLSKeyFile)
-	} else {
-		logger.Log(logging.Entry{
-			Level:  logging.LevelInfo,
-			Action: "server.start",
-			Result: "LISTENING",
-			Msg:    "listening on " + cfg.ListenAddr + " (http; TLS disabled - expected behind TLS-terminating reverse proxy or debug mode)",
-			Extra:  map[string]any{"tls": false},
-		})
-		err = srv.ListenAndServe()
-	}
+	logger.Log(logging.Entry{
+		Level:  logging.LevelInfo,
+		Action: "server.start",
+		Result: "LISTENING",
+		Msg:    "listening on " + cfg.ListenAddr + " (http)",
+	})
+	err = srv.ListenAndServe()
 	if err != nil && err != http.ErrServerClosed {
 		logger.Log(logging.Entry{Level: logging.LevelError, Action: "server.stop", Result: "FAILED", Msg: err.Error()})
 		os.Exit(1)

@@ -31,19 +31,12 @@ func TestDeployExampleControlConfigs(t *testing.T) {
 	if minCfg.ListenAddr == "" || minCfg.AdminAPIKey == "" || minCfg.PublicURL == "" {
 		t.Fatalf("minimal control.yaml missing required/core fields: %+v", minCfg)
 	}
-	if minCfg.TLSCertFile != "" || minCfg.TLSKeyFile != "" {
-		t.Fatalf("minimal control.yaml must omit tls_cert_file and tls_key_file, got cert=%q key=%q", minCfg.TLSCertFile, minCfg.TLSKeyFile)
-	}
-	if minCfg.CACertFile != "" || minCfg.CACertPEM != "" {
-		t.Fatalf("minimal control.yaml must omit ca_cert_file and ca_cert_pem, got file=%q pem=%q", minCfg.CACertFile, minCfg.CACertPEM)
-	}
 	if minCfg.WebhookURL != "" || minCfg.WebhookSecret != "" {
 		t.Fatalf("minimal control.yaml must omit webhook settings, got url=%q", minCfg.WebhookURL)
 	}
 	if err := bootstrap.ValidateOptions(bootstrap.Options{
 		PublicURL:      minCfg.PublicURL,
 		AllowedSigners: minCfg.AllowedSigners,
-		CACertPEM:      minCfg.CACertPEM,
 	}); err != nil {
 		t.Fatalf("minimal bootstrap.ValidateOptions failed: %v", err)
 	}
@@ -51,15 +44,12 @@ func TestDeployExampleControlConfigs(t *testing.T) {
 	fullCfg := decodeStrictControlYAML(t, "../../../deploy/examples/full/control.yaml")
 	if fullCfg.ListenAddr == "" || fullCfg.DBPath == "" || fullCfg.AdminAPIKey == "" ||
 		fullCfg.WebhookURL == "" || fullCfg.WebhookSecret == "" ||
-		fullCfg.TLSCertFile == "" || fullCfg.TLSKeyFile == "" ||
-		fullCfg.PublicURL == "" ||
-		fullCfg.AllowedSignersFile == "" || fullCfg.CACertFile == "" {
+		fullCfg.PublicURL == "" || fullCfg.AllowedSignersFile == "" {
 		t.Fatalf("full control.yaml missing expected fields: %+v", fullCfg)
 	}
 	if err := bootstrap.ValidateOptions(bootstrap.Options{
 		PublicURL:      fullCfg.PublicURL,
 		AllowedSigners: fullCfg.AllowedSigners,
-		CACertPEM:      fullCfg.CACertPEM,
 	}); err != nil {
 		t.Fatalf("full bootstrap.ValidateOptions failed: %v", err)
 	}

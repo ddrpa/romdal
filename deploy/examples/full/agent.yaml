@@ -1,12 +1,8 @@
 # Römdal Agent 完整参考配置（覆盖 engine.Config 全部受支持字段）
 # 生产环境中该文件通常由控制面一键安装脚本自动生成；此文件便于查阅全量字段与手工联调。
 
-# 必填：控制面可达地址（默认强制 https://）
-control_url: "https://control.example.com:8443"
-
-# 可选：自定义 CA 根证书路径（PEM 格式）；注意设置后会“替换”而非追加操作系统默认根证书库。
-# 若控制面（或前置 Nginx）使用公网受信任 CA 证书，请留空或省略此项。
-ca_cert_path: "/etc/romdal/ca.crt"
+# 必填：控制面可达地址（默认强制 https://，由操作系统默认根证书库校验）
+control_url: "https://control.example.com"
 
 # 仅限开发/测试环境开启：设为 true 后允许 control_url 使用明文 http://（严禁在生产环境开启）
 debug_mode: false

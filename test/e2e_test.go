@@ -4,20 +4,12 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
-	"crypto/ecdsa"
-	"crypto/elliptic"
 	"crypto/hmac"
-	"crypto/rand"
 	"crypto/sha256"
-	"crypto/tls"
-	"crypto/x509"
-	"crypto/x509/pkix"
 	"encoding/hex"
 	"encoding/json"
-	"encoding/pem"
 	"fmt"
 	"io"
-	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -32,7 +24,7 @@ import (
 	"romdal/pkg/protocol"
 )
 
-func TestEndToEndBinariesOverHTTPS(t *testing.T) {
+func TestEndToEndBinaries(t *testing.T) {
 	root := t.TempDir()
 	binDir := filepath.Join(root, "bin")
 	if err := os.MkdirAll(binDir, 0755); err != nil {
@@ -104,17 +96,8 @@ func TestEndToEndBinariesOverHTTPS(t *testing.T) {
 	}))
 	defer whSrv.Close()
 
-	// 2. Generate self-signed TLS cert for romdal-control.
-	tlsCertPath, tlsKeyPath := generateTLSCert(t, root)
-	caBytes, _ := os.ReadFile(tlsCertPath)
-	caPool := x509.NewCertPool()
-	caPool.AppendCertsFromPEM(caBytes)
-	httpClient := &http.Client{
-		Timeout: 5 * time.Second,
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{RootCAs: caPool},
-		},
-	}
+	// 2. Start romdal-control over plain HTTP.
+	httpClient := &http.Client{Timeout: 5 * time.Second}
 
 	// Pick free port.
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -126,7 +109,7 @@ func TestEndToEndBinariesOverHTTPS(t *testing.T) {
 
 	adminKey := "e2e-admin-secret"
 	dbPath := filepath.Join(root, "romdal.db")
-	baseURL := "https://" + addr
+	baseURL := "http://" + addr
 	signersPath := filepath.Join(root, "allowed_signers")
 	_ = os.WriteFile(signersPath, []byte("ops@romdal namespaces=\"romdal-release\" ssh-ed25519 AAAA\n"), 0600)
 	ctrlCmd := exec.Command(controlBin,
@@ -135,11 +118,8 @@ func TestEndToEndBinariesOverHTTPS(t *testing.T) {
 		"--admin-key", adminKey,
 		"--webhook-url", whSrv.URL,
 		"--webhook-secret", whSecret,
-		"--tls-cert", tlsCertPath,
-		"--tls-key", tlsKeyPath,
 		"--public-url", baseURL,
 		"--allowed-signers-file", signersPath,
-		"--ca-cert-file", tlsCertPath,
 	)
 	if err := ctrlCmd.Start(); err != nil {
 		t.Fatalf("start romdal-control: %v", err)
@@ -152,7 +132,7 @@ func TestEndToEndBinariesOverHTTPS(t *testing.T) {
 	waitForHealth(t, httpClient, baseURL+"/healthz")
 
 	// 3. Create bootstrap token via Northbound API (with required policies).
-	bootBody := `{"ttl_seconds":120,"config":{"enabled_actions":["cert.challenge.mount","cert.deploy","cert.challenge.cleanup"],"policies":{"e2e":{"cert":[{"domains":["e2e.example.com"],"challenge_dir":"/var/www/e2e"}]}}}}`
+	bootBody := `{"ttl_seconds":120,"config":{"debug_mode":true,"enabled_actions":["cert.challenge.mount","cert.deploy","cert.challenge.cleanup"],"policies":{"e2e":{"cert":[{"domains":["e2e.example.com"],"challenge_dir":"/var/www/e2e"}]}}}}`
 	tokReq, _ := http.NewRequest(http.MethodPost, baseURL+"/api/v1/bootstrap-tokens", strings.NewReader(bootBody))
 	tokReq.Header.Set("Authorization", "Bearer "+adminKey)
 	tokResp, err := httpClient.Do(tokReq)
@@ -194,7 +174,7 @@ esac
 	// 5. Write agent.yaml and run `romdal-agent enroll`.
 	stateDir := filepath.Join(root, "agent-state")
 	agentYAML := fmt.Sprintf(`control_url: "%s"
-ca_cert_path: "%s"
+debug_mode: true
 enabled_actions:
   - cert.challenge.mount
   - cert.deploy
@@ -204,7 +184,7 @@ helper_bin_path: "%s"
 use_sudo: false
 cruise_interval: 1h
 burst_ttl: 1h
-`, baseURL, tlsCertPath, stateDir, shimHelper)
+`, baseURL, stateDir, shimHelper)
 	if err := os.WriteFile(agentCfgPath, []byte(agentYAML), 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -402,10 +382,12 @@ func TestEndToEndDebugModeOverHTTP(t *testing.T) {
 		}
 	}
 
-	// 1. romdal-control must reject partial TLS configuration (--tls-cert without --tls-key).
-	badCtrl := exec.Command(controlBin, "--admin-key", "secret", "--tls-cert", "/tmp/nonexistent.crt")
-	if out, err := badCtrl.CombinedOutput(); err == nil {
-		t.Fatalf("expected romdal-control to reject partial TLS config, output=%s", string(out))
+	// 1. romdal-control must reject removed TLS / CA CLI flags.
+	for _, removedFlag := range []string{"--tls-cert", "--ca-cert-file"} {
+		badCtrl := exec.Command(controlBin, "--admin-key", "secret", removedFlag, "/tmp/nonexistent.crt")
+		if out, err := badCtrl.CombinedOutput(); err == nil {
+			t.Fatalf("expected romdal-control to reject removed flag %s, output=%s", removedFlag, string(out))
+		}
 	}
 
 	// 2. Start romdal-control without TLS (plain HTTP, e.g. behind Nginx or local debug).
@@ -648,16 +630,7 @@ func TestEndToEndIncrementalInstallAndRevoke(t *testing.T) {
 	}))
 	defer whSrv.Close()
 
-	tlsCertPath, tlsKeyPath := generateTLSCert(t, root)
-	caBytes, _ := os.ReadFile(tlsCertPath)
-	caPool := x509.NewCertPool()
-	caPool.AppendCertsFromPEM(caBytes)
-	httpClient := &http.Client{
-		Timeout: 5 * time.Second,
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{RootCAs: caPool},
-		},
-	}
+	httpClient := &http.Client{Timeout: 5 * time.Second}
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -665,7 +638,7 @@ func TestEndToEndIncrementalInstallAndRevoke(t *testing.T) {
 	}
 	addr := ln.Addr().String()
 	_ = ln.Close()
-	baseURL := "https://" + addr
+	baseURL := "http://" + addr
 
 	adminKey := "e2e-bootstrap-admin-secret"
 	dbPath := filepath.Join(root, "romdal-boot.db")
@@ -677,11 +650,8 @@ func TestEndToEndIncrementalInstallAndRevoke(t *testing.T) {
 		"--admin-key", adminKey,
 		"--webhook-url", whSrv.URL,
 		"--webhook-secret", whSecret,
-		"--tls-cert", tlsCertPath,
-		"--tls-key", tlsKeyPath,
 		"--public-url", baseURL,
 		"--allowed-signers-file", signersPath,
-		"--ca-cert-file", tlsCertPath,
 	)
 	if err := ctrlCmd.Start(); err != nil {
 		t.Fatalf("start romdal-control: %v", err)
@@ -741,6 +711,24 @@ func TestEndToEndIncrementalInstallAndRevoke(t *testing.T) {
 	}
 	relResp.Body.Close()
 
+	// Verify POST /api/v1/releases rejects removed bundle_url field.
+	badRelPayload, _ := json.Marshal(map[string]any{
+		"version":       "0.2.1",
+		"bundle_url":    "https://artifacts.example.com/romdal-bundle-v0.2.1.tar.gz",
+		"bundle_path":   bundlePath,
+		"bundle_sha256": hex.EncodeToString(bundleSum[:]),
+		"manifest_json": map[string]any{"version": "0.2.1"},
+		"signature_pem": "-----BEGIN SSH SIGNATURE-----\ntest\n-----END SSH SIGNATURE-----\n",
+	})
+	badRelReq, _ := http.NewRequest(http.MethodPost, baseURL+"/api/v1/releases", bytes.NewReader(badRelPayload))
+	badRelReq.Header.Set("Authorization", "Bearer "+adminKey)
+	badRelReq.Header.Set("Content-Type", "application/json")
+	badRelResp, err := httpClient.Do(badRelReq)
+	if err != nil || badRelResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for removed bundle_url field, got err=%v resp=%+v", err, badRelResp)
+	}
+	badRelResp.Body.Close()
+
 	// 0. Bootstrap-tokens request enabling cert actions without policies must be rejected with 400.
 	badTokReq, _ := http.NewRequest(http.MethodPost, baseURL+"/api/v1/bootstrap-tokens", strings.NewReader(`{"ttl_seconds":120,"config":{"enabled_actions":["cert.deploy"]}}`))
 	badTokReq.Header.Set("Authorization", "Bearer "+adminKey)
@@ -755,6 +743,7 @@ func TestEndToEndIncrementalInstallAndRevoke(t *testing.T) {
 		"ttl_seconds": 300,
 		"tags":        map[string]string{"env": "prod"},
 		"config": map[string]any{
+			"debug_mode":      true,
 			"enabled_actions": []string{"cert.deploy"},
 			"policies": map[string]any{
 				"default": map[string]any{
@@ -794,6 +783,11 @@ func TestEndToEndIncrementalInstallAndRevoke(t *testing.T) {
 	scBytes, _ := io.ReadAll(scResp.Body)
 	scResp.Body.Close()
 	assertBashSyntaxE2E(t, string(scBytes))
+	for _, forbidden := range []string{"ca.crt", "--cacert"} {
+		if strings.Contains(string(scBytes), forbidden) {
+			t.Fatalf("expected install.sh not to contain %q", forbidden)
+		}
+	}
 
 	bReq, _ := http.NewRequest(http.MethodGet, baseURL+"/bootstrap/v1/bundle", nil)
 	bReq.Header.Set("Authorization", "Bearer "+tokOut.BootstrapToken)
@@ -834,7 +828,6 @@ fi
 	writeIncomingFile := func(path string, cfg map[string]any) {
 		b, _ := json.Marshal(map[string]any{
 			"control_url": baseURL,
-			"has_ca":      false,
 			"config":      cfg,
 		})
 		if err := os.WriteFile(path, b, 0600); err != nil {
@@ -843,6 +836,7 @@ fi
 	}
 	incPathA := filepath.Join(root, "incoming-a.json")
 	writeIncomingFile(incPathA, map[string]any{
+		"debug_mode":      true,
 		"enabled_actions": []string{"cert.deploy"},
 		"policies": map[string]any{
 			"default": map[string]any{
@@ -862,9 +856,6 @@ fi
 	).CombinedOutput(); err != nil {
 		t.Fatalf("apply-bootstrap (fresh) failed: %v\n%s", err, string(out))
 	}
-	// Point agent.yaml ca_cert_path to test CA so romdal-agent TLS trusts self-signed control.
-	agentYAMLBytes, _ := os.ReadFile(agentCfgPath)
-	_ = os.WriteFile(agentCfgPath, []byte(strings.ReplaceAll(string(agentYAMLBytes), `ca_cert_path: ""`, fmt.Sprintf(`ca_cert_path: %q`, tlsCertPath))), 0644)
 
 	enrollOut, err := exec.Command(agentBin, "enroll", "--token", tokOut.BootstrapToken).CombinedOutput()
 	if err != nil {
@@ -891,6 +882,7 @@ fi
 	bootPayloadB, _ := json.Marshal(map[string]any{
 		"ttl_seconds": 300,
 		"config": map[string]any{
+			"debug_mode":      true,
 			"enabled_actions": []string{"cert.challenge.mount", "cert.deploy", "cert.challenge.cleanup"},
 			"policies": map[string]any{
 				"default": map[string]any{
@@ -955,9 +947,6 @@ fi
 	if !strings.Contains(string(applyOutB), "mode=incremental") {
 		t.Fatalf("expected incremental mode output, got %q", string(applyOutB))
 	}
-	// Restore test CA path in agent.yaml (since HasCA was false in incoming payload).
-	agentYAMLBytesB, _ := os.ReadFile(agentCfgPath)
-	_ = os.WriteFile(agentCfgPath, []byte(strings.ReplaceAll(string(agentYAMLBytesB), `ca_cert_path: ""`, fmt.Sprintf(`ca_cert_path: %q`, tlsCertPath))), 0644)
 
 	incEnrollOut, err := exec.Command(agentBin, "enroll", "--token", tokOutB.BootstrapToken).CombinedOutput()
 	if err != nil {
@@ -1061,6 +1050,11 @@ fi
 	if !strings.Contains(string(revScBytes), "userdel romdal") {
 		t.Fatalf("expected revoke.sh to execute full uninstall (userdel romdal)")
 	}
+	for _, forbidden := range []string{"ca.crt", "--cacert"} {
+		if strings.Contains(string(revScBytes), forbidden) {
+			t.Fatalf("expected revoke.sh not to contain %q", forbidden)
+		}
+	}
 
 	ackReq, _ := http.NewRequest(http.MethodPost, baseURL+"/bootstrap/v1/revoke-ack", strings.NewReader(`{"hostname":"e2e-host"}`))
 	ackReq.Header.Set("Authorization", "Bearer "+revOut.BootstrapToken)
@@ -1123,29 +1117,6 @@ func assertBashSyntaxE2E(t *testing.T, script string) {
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("bash -n failed: %v\n%s", err, string(out))
 	}
-}
-
-func generateTLSCert(t *testing.T, dir string) (string, string) {
-	t.Helper()
-	priv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	tmpl := x509.Certificate{
-		SerialNumber: big.NewInt(1),
-		Subject:      pkix.Name{CommonName: "127.0.0.1"},
-		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(24 * time.Hour),
-		KeyUsage:     x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		IsCA:         true,
-		BasicConstraintsValid: true,
-	}
-	der, _ := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, &priv.PublicKey, priv)
-	certPath := filepath.Join(dir, "server.crt")
-	keyPath := filepath.Join(dir, "server.key")
-	_ = os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0644)
-	kb, _ := x509.MarshalECPrivateKey(priv)
-	_ = os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: kb}), 0600)
-	return certPath, keyPath
 }
 
 func waitForHealth(t *testing.T, client *http.Client, url string) {

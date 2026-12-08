@@ -65,7 +65,7 @@ Römdal 的任务与命令分为 4 个层次：
 | `version` | `string` | `source:"remote"` | 是 | 目标发布版本的 SemVer 字符串（必须严格大于当前运行版本 `version.Version`） |
 
 * **执行操作**：
-  1. **`romdal-agent` 拉取与暂存**：调用控制面 `GET /agent/v1/releases/{version}` 获取 `manifest_json`、`signature_pem` 与 `bundle_url`，将 `manifest.json`、`manifest.json.sig` 和 `romdal-bundle-v<version>.tar.gz` 写入 `<state_dir>/staging/`（权限 `0600`），并在函数退出时清理这 3 个暂存文件。
+  1. **`romdal-agent` 拉取与暂存**：调用控制面 `GET /agent/v1/releases/{version}` 获取 `manifest_json` 与 `signature_pem`，并从控制面 `/agent/v1/releases/{version}/bundle` 下载归档包，将 `manifest.json`、`manifest.json.sig` 和 `romdal-bundle-v<version>.tar.gz` 写入 `<state_dir>/staging/`（权限 `0600`），并在函数退出时清理这 3 个暂存文件。
   2. **调用特权 IPC**：通过 bridge 向 `romdal-helper` 发送 `sys.self_update` IPC 请求（仅传递上述 3 个纯文件名）。
   3. **`romdal-helper` 验签、防降级与原子替换**：
      * **防 TOCTOU 内存读取**：校验暂存文件名无路径分隔符或 dot 段，确认 `staging/` 为真实目录且文件为非常规文件之外的常规非符号链接文件，一次性读入内存（大小限制：`manifest.json` 1MB、`manifest.json.sig` 64KB、`bundle` 64MB）。
@@ -195,7 +195,7 @@ Römdal 的任务与命令分为 4 个层次：
 
 | 命令形式 | 主要参数 / 环境变量 | 执行操作 |
 | :--- | :--- | :--- |
-| `romdal-control [flags]` | `--config`（`control.yaml` 路径）<br>`--listen`（默认 `:8443`）<br>`--db`（默认 `/var/lib/romdal-control/romdal.db`）<br>`--admin-key`（或 `ROMDAL_ADMIN_API_KEY`，必填）<br>`--webhook-url`、`--webhook-secret`（或 `ROMDAL_WEBHOOK_SECRET`）<br>`--tls-cert`、`--tls-key`（需成对指定；均省略时以 HTTP 启动）<br>`--public-url`<br>`--allowed-signers` / `--allowed-signers-file`<br>`--ca-cert-file` | 打开 SQLite（WAL 模式），挂载 `/api/v1/*` 北向管理接口、`/agent/v1/*` 南向节点接口、`/bootstrap/v1/*` 引导端点及 `/healthz`；启动节点失联巡检协程（超时标记 `INACTIVE` 并触发 `node.inactive`）；若配置了 `webhook_url` 则启动异步 Outbox Webhook 推送协程 |
+| `romdal-control [flags]` | `--config`（`control.yaml` 路径）<br>`--listen`（默认 `127.0.0.1:8080`）<br>`--db`（默认 `/var/lib/romdal-control/romdal.db`）<br>`--admin-key`（或 `ROMDAL_ADMIN_API_KEY`，必填）<br>`--webhook-url`、`--webhook-secret`（或 `ROMDAL_WEBHOOK_SECRET`）<br>`--public-url`<br>`--allowed-signers` / `--allowed-signers-file` | 打开 SQLite（WAL 模式），挂载 `/api/v1/*` 北向管理接口、`/agent/v1/*` 南向节点接口、`/bootstrap/v1/*` 引导端点及 `/healthz`；启动节点失联巡检协程（超时标记 `INACTIVE` 并触发 `node.inactive`）；若配置了 `webhook_url` 则启动异步 Outbox Webhook 推送协程 |
 | `romdal-control --version` | 无 | 输出当前编译版本 `version.Version` |
 
 ### 5.4 运维守卫、引导脚本与构建命令

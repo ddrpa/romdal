@@ -388,3 +388,60 @@ func TestNorthboundInactiveNodeRejected(t *testing.T) {
 		t.Fatalf("expected 409 Conflict for INACTIVE node, got %d %s", taskRec.Code, taskRec.Body.String())
 	}
 }
+
+func TestNorthboundCreateReleaseValidation(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "romdal.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	h := NewHandler(st, scheduler.New(st), "secret-admin")
+	mux := http.NewServeMux()
+	h.RegisterRoutes(mux)
+
+	doPost := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/releases", bytes.NewReader([]byte(body)))
+		req.Header.Set("Authorization", "Bearer secret-admin")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Valid local bundle_path succeeds.
+	okRec := doPost(`{
+		"version": "0.2.0",
+		"bundle_path": "/var/lib/romdal-control/releases/romdal-bundle-v0.2.0.tar.gz",
+		"bundle_sha256": "deadbeef",
+		"manifest_json": {"version":"0.2.0"},
+		"signature_pem": "-----BEGIN SSH SIGNATURE-----\ntest\n-----END SSH SIGNATURE-----"
+	}`)
+	if okRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 Created, got %d %s", okRec.Code, okRec.Body.String())
+	}
+
+	// 2. Missing bundle_path is rejected with 400.
+	missingPathRec := doPost(`{
+		"version": "0.2.1",
+		"bundle_sha256": "deadbeef",
+		"manifest_json": {"version":"0.2.1"},
+		"signature_pem": "-----BEGIN SSH SIGNATURE-----\ntest\n-----END SSH SIGNATURE-----"
+	}`)
+	if missingPathRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 Bad Request for missing bundle_path, got %d %s", missingPathRec.Code, missingPathRec.Body.String())
+	}
+
+	// 3. Legacy/removed bundle_url field is rejected with 400.
+	legacyURLRec := doPost(`{
+		"version": "0.2.2",
+		"bundle_url": "https://artifacts.example.com/romdal-bundle-v0.2.2.tar.gz",
+		"bundle_path": "/var/lib/romdal-control/releases/romdal-bundle-v0.2.2.tar.gz",
+		"bundle_sha256": "deadbeef",
+		"manifest_json": {"version":"0.2.2"},
+		"signature_pem": "-----BEGIN SSH SIGNATURE-----\ntest\n-----END SSH SIGNATURE-----"
+	}`)
+	if legacyURLRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 Bad Request for removed bundle_url field, got %d %s", legacyURLRec.Code, legacyURLRec.Body.String())
+	}
+}

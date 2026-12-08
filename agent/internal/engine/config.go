@@ -1,7 +1,10 @@
 package engine
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"strings"
@@ -16,10 +19,9 @@ const DefaultAgentConfigPath = "/etc/romdal/agent.yaml"
 
 // Config holds the read-only configuration loaded from /etc/romdal/agent.yaml.
 type Config struct {
-	ControlURL        string        `yaml:"control_url"`
-	CACertPath        string        `yaml:"ca_cert_path"`
-	DebugMode         bool          `yaml:"debug_mode"`
-	EnabledActions    []string      `yaml:"enabled_actions"`
+	ControlURL     string        `yaml:"control_url"`
+	DebugMode      bool          `yaml:"debug_mode"`
+	EnabledActions []string      `yaml:"enabled_actions"`
 	StateDir          string        `yaml:"state_dir"`
 	HelperBinPath     string        `yaml:"helper_bin_path"`
 	UseSudo           *bool         `yaml:"use_sudo"`
@@ -51,7 +53,9 @@ func LoadConfigWithOptions(path string, opts LoadOptions) (Config, error) {
 		return Config{}, fmt.Errorf("read agent config %q: %w", path, err)
 	}
 	var cfg Config
-	if err := yaml.Unmarshal(data, &cfg); err != nil {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
 		return Config{}, fmt.Errorf("parse agent config %q: %w", path, err)
 	}
 	if opts.DebugMode {

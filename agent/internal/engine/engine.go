@@ -27,7 +27,7 @@ type ControlAPI interface {
 	Poll(ctx context.Context, creds Credentials, req protocol.PollRequest) (*protocol.PollResponse, error)
 	Ack(ctx context.Context, creds Credentials, req protocol.AckRequest) error
 	GetRelease(ctx context.Context, creds Credentials, version string) (*protocol.ReleaseMetadata, error)
-	DownloadReleaseBundle(ctx context.Context, creds Credentials, version, bundleURL, destPath string) error
+	DownloadReleaseBundle(ctx context.Context, creds Credentials, version, destPath string) error
 }
 
 // Engine is the single-process state machine for romdal-agent.
@@ -105,7 +105,7 @@ func (e *Engine) FetchRelease(ctx context.Context, ver, stagingDir string) (stri
 	if err := os.WriteFile(filepath.Join(stagingDir, sigFile), []byte(meta.SignaturePEM), 0600); err != nil {
 		return "", "", "", err
 	}
-	if err := e.api.DownloadReleaseBundle(ctx, creds, ver, meta.BundleURL, filepath.Join(stagingDir, bundleFile)); err != nil {
+	if err := e.api.DownloadReleaseBundle(ctx, creds, ver, filepath.Join(stagingDir, bundleFile)); err != nil {
 		return "", "", "", err
 	}
 	return bundleFile, manifestFile, sigFile, nil

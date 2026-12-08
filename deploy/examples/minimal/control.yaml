@@ -1,9 +1,7 @@
-# Römdal 控制面最小可运行配置（前置 Nginx 终结 TLS，控制面不配置 TLS 证书）
+# Römdal 控制面最小可运行配置（仅监听 HTTP，推荐前置 Nginx 配合公网 CA 终结 TLS）
 #
 # 省略的可选字段均使用内置默认值：
 #   db_path: "/var/lib/romdal-control/romdal.db"
-#   tls_cert_file / tls_key_file: 留空（以明文 HTTP 监听，仅绑定本机回环地址）
-#   ca_cert_file / ca_cert_pem: 留空（Nginx 使用公网受信任 CA 时，节点直接复用系统根证书库）
 #   webhook_url / webhook_secret: 留空（关闭异步 Webhook 事件推送）
 #   allowed_signers / allowed_signers_file: 留空（暂不启用自更新 OpenSSH 验签公钥下发）
 
